@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from datetime import datetime
 
 from app.models import Instrument, Task, TaskExecutionSegment, TimeSlot
@@ -7,7 +8,9 @@ from app.services.instrument_status_service import mark_instrument_running
 from app.services.instrument_occupancy_service import current_occupying_task
 from app.services.task_delay_status_service import mark_task_delayed
 from app.domain.errors import DomainConflictError, DomainNotFoundError
-from app.repositories.task_execution_repository import lock_task
+from app.domain.execution_time import execution_minute
+from app.services.task_start_conflict_service import ensure_start_resources_available
+from app.repositories.task_execution_repository import earliest_unfinished_instrument_slot, lock_task
 from app.services.execution_segment_lifecycle_service import (
     ExecutionSegmentStateError,
     ensure_no_open_execution_segment,
@@ -17,6 +20,8 @@ from app.services.execution_segment_lifecycle_service import (
 COMPLETED_TASK_STATUSES = {"done", "completed"}
 STARTABLE_SLOT_STATUSES = {"scheduled", "blocked", "paused", "interrupted"}
 RUNNING_CONTINUATION_STATUSES = {"scheduled", "running", "blocked", "paused", "interrupted"}
+
+_logger = logging.getLogger(__name__)
 
 
 class TaskExecutionNotFoundError(DomainNotFoundError):
@@ -52,11 +57,16 @@ def start_task_execution(
     # 暂停切换要把切换那一刻传进来。那条路径上目标时间槽被压成零长度锚点钉在切换
     # 时刻，而重排求解要跑几秒；这里若自己再取一次当前时间，锚点就永远落在它之前，
     # 恢复时会被判成"没有可恢复的未来活动时间槽"。
-    started_at = started_at or datetime.now()
+    started_at = execution_minute(started_at or datetime.now())
     slot = _resume_anchor_slot(task, slot, started_at)
     if advance_schedule:
         _advance_resumed_schedule(db, task, slot, started_at)
     _ensure_can_start(db, task, slot, allow_queue_insert)
+    try:
+        ensure_start_resources_available(db, task, slot, started_at)
+    except DomainConflictError as exc:
+        raise TaskExecutionInvalidError(str(exc)) from exc
+    slot = _separate_execution_history(db, slot, started_at)
 
     task.status = "running"
     if slot.plan_start and started_at > slot.plan_start:
@@ -75,7 +85,7 @@ def start_task_execution(
     ensure_running_continuation_consistent(task, slot)
     execution_operator_id = operator_id or _default_execution_operator_id(task)
     db.add(TaskExecutionSegment(
-        task_id=task.id,
+        task=task,
         slot_id=slot.id,
         instrument_id=slot.instrument_id,
         operator_id=execution_operator_id,
@@ -103,7 +113,18 @@ def ensure_running_continuation_consistent(task: Task, start_slot: TimeSlot) -> 
         and slot.status in {"paused", "blocked", "interrupted"}
     ]
     if stale_slots:
-        raise TaskExecutionInvalidError("任务恢复后仍存在未同步的后续时间槽")
+        raise TaskExecutionInvalidError("任务开始后仍存在未同步的后续时间槽")
+
+
+def paused_task_has_no_future_slot(task: Task, at: datetime | None = None) -> bool:
+    current_time = at or datetime.now()
+    if task.status != "paused" or not any(
+        slot.actual_start is not None for slot in task.time_slots
+    ):
+        return False
+    return not any(
+        _is_future_start_slot(slot, current_time) for slot in task.time_slots
+    )
 
 
 def _normalize_future_continuations(task: Task, start_slot: TimeSlot) -> None:
@@ -130,14 +151,18 @@ def reconcile_task_status_from_slots(task: Task, requested_slot: TimeSlot) -> No
 
 
 def ensure_predecessors_completed(task: Task) -> None:
-    incomplete = []
-    for dependency in task.predecessors:
-        for name in _incomplete_leaf_task_names(dependency.predecessor):
-            if name not in incomplete:
-                incomplete.append(name)
+    incomplete = incomplete_predecessor_names(task)
     if incomplete:
         names = "、".join(incomplete[:3])
         raise TaskExecutionInvalidError(f"前置任务【{names}】尚未完成，不能操作【{task.name}】")
+
+
+def incomplete_predecessor_names(task: Task) -> list[str]:
+    return list(dict.fromkeys(
+        name
+        for dependency in task.predecessors
+        for name in _incomplete_leaf_task_names(dependency.predecessor)
+    ))
 
 
 def predecessors_completed(task: Task) -> bool:
@@ -194,22 +219,12 @@ def _ensure_can_start(db, task: Task, slot: TimeSlot, allow_queue_insert: bool =
 
 
 def _ensure_earlier_instrument_tasks_completed(db, task: Task, slot: TimeSlot) -> None:
-    earlier_slot = (
-        db.query(TimeSlot)
-        .join(Task, Task.id == TimeSlot.task_id)
-        .filter(
-            TimeSlot.instrument_id == slot.instrument_id,
-            TimeSlot.task_id != task.id,
-            TimeSlot.plan_start < slot.plan_start,
-            TimeSlot.plan_end > slot.plan_start,
-            TimeSlot.status.in_(["scheduled", "running", "paused", "blocked", "interrupted"]),
-            TimeSlot.lifecycle_status == "active",
-            Task.status.notin_(["done", "completed"]),
-        )
-        .order_by(TimeSlot.plan_start, TimeSlot.id)
-        .first()
-    )
+    earlier_slot = earliest_unfinished_instrument_slot(db, slot)
     if earlier_slot and earlier_slot.task:
+        _logger.warning(
+            "task_start_rejected instrument_id=%s task_id=%s earlier_task_id=%s reason=queue_order",
+            slot.instrument_id, task.id, earlier_slot.task_id,
+        )
         project = earlier_slot.task.project
         project_label = " · ".join(
             value for value in [project.code, project.name] if value
@@ -234,20 +249,54 @@ def _continuous_slots(db, start_slot: TimeSlot) -> list[TimeSlot]:
     )
 
 
+def _is_future_start_slot(slot: TimeSlot, at: datetime) -> bool:
+    return (
+        slot.lifecycle_status == "active"
+        and slot.status in STARTABLE_SLOT_STATUSES
+        and slot.plan_end >= at
+        and (slot.actual_end is None or slot.actual_end < slot.plan_end)
+    )
+
+
 def _resume_anchor_slot(task: Task, requested_slot: TimeSlot, started_at: datetime) -> TimeSlot:
     if task.status not in {"paused", "blocked", "interrupted"}:
         return requested_slot
     candidates = sorted(
         (
             slot for slot in task.time_slots
-            if slot.lifecycle_status == "active"
-            and slot.status in STARTABLE_SLOT_STATUSES and slot.plan_end >= started_at
+            if _is_future_start_slot(slot, started_at)
         ),
         key=lambda slot: (slot.plan_start, slot.id),
     )
     if candidates:
         return candidates[0]
-    raise TaskExecutionInvalidError("任务没有可恢复的未来活动时间槽，请先重新排程")
+    raise TaskExecutionInvalidError("任务没有可开始的未来活动时间槽，请先重新排程")
+
+
+def _separate_execution_history(db, slot: TimeSlot, started_at: datetime) -> TimeSlot:
+    """保留已结束的执行时间槽，剩余计划使用新的时间槽。"""
+    if slot.actual_start is None:
+        return slot
+    if slot.actual_end is None:
+        raise TaskExecutionInvalidError("任务存在未结束的时间槽，不能重复开始")
+    continuation = TimeSlot(
+        task=slot.task,
+        instrument_id=slot.instrument_id,
+        schedule_run_id=slot.schedule_run_id,
+        plan_start=max(slot.plan_start, slot.actual_end),
+        plan_end=slot.plan_end,
+        tier=slot.tier,
+        status="scheduled",
+        lifecycle_status="active",
+        is_night_run=slot.is_night_run,
+    )
+    db.add(continuation)
+    db.flush()
+    slot.lifecycle_status = "superseded"
+    slot.superseded_at = started_at
+    slot.superseded_by_slot_id = continuation.id
+    slot.superseded_reason = "暂停任务再次开始，保留历史执行记录"
+    return continuation
 
 
 def _advance_resumed_schedule(db, task: Task, anchor: TimeSlot, started_at: datetime) -> None:

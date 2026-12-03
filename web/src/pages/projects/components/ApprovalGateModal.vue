@@ -21,8 +21,8 @@
           optionFilterProp="label"
         />
       </a-form-item>
-      <a-form-item label="前置方案任务" required>
-        <a-select v-model:value="form.predecessorTaskId" :options="taskOptions" placeholder="选择方案编写任务" showSearch optionFilterProp="label" />
+      <a-form-item label="前置方案任务">
+        <a-select v-model:value="form.predecessorTaskId" :options="taskOptions" placeholder="无前置任务" allowClear showSearch optionFilterProp="label" />
       </a-form-item>
       <a-form-item label="签批后解锁的任务" required>
         <a-select v-model:value="form.unlockTaskIds" mode="multiple" :options="unlockOptions" placeholder="选择方法验证等后续任务" showSearch optionFilterProp="label" />
@@ -66,7 +66,6 @@ watch(() => props.open, value => {
 function submit() {
   if (!form.name.trim()) { message.error('请输入限制名称'); return }
   if (!form.assigneeId) { message.error('请选择负责人'); return }
-  if (!form.predecessorTaskId) { message.error('请选择前置方案任务'); return }
   if (!form.unlockTaskIds.length) { message.error('请选择签批后解锁的任务'); return }
   emit('submit', {
     name: form.name.trim(),

@@ -56,14 +56,16 @@ def rebuild_instrument_bridge_reservations(db, schedule_run_id: str | None = Non
 def valid_bridge_reservations(db, query) -> list[InstrumentBridgeReservation]:
     # 逐条判定都要走一遍 _bridge_for_manual_task，而它内部按负责人全库扫描。
     # 一次请求里共用同一份缓存，同一负责人只扫一次。
+    reservations = query.all()
     cache: dict = {}
+    _load_reservation_sources(db, reservations, cache)
     return [
-        reservation for reservation in query.all()
+        reservation for reservation in reservations
         if _is_current(db, reservation, cache)
     ]
 
 
-def active_bridge_reservation_views(db, start_date=None, end_date=None) -> list[dict]:
+def active_bridge_reservation_views(db, start_date=None, end_date=None, cache=None) -> list[dict]:
     """Derive bridge rows for active slots when persisted rows predate the sync hook."""
     query = db.query(TimeSlot).join(Task).options(
         joinedload(TimeSlot.task).joinedload(Task.project),
@@ -83,9 +85,13 @@ def active_bridge_reservation_views(db, start_date=None, end_date=None) -> list[
     if end_date is not None:
         query = query.filter(TimeSlot.plan_start < end_date)
 
+    slots = query.order_by(TimeSlot.plan_start, TimeSlot.id).all()
     result = []
-    cache: dict = {}
-    for slot in query.order_by(TimeSlot.plan_start, TimeSlot.id).all():
+    cache = cache if cache is not None else {}
+    cache.setdefault(_SOURCE_CACHE, {}).update(
+        _source_slots_by_task(db, {slot.task_id for slot in slots})
+    )
+    for slot in slots:
         bridge = _bridge_for_manual_task(db, slot, cache)
         if bridge is None:
             continue
@@ -118,21 +124,22 @@ def bridge_reservation_rows(db, start_date=None, end_date=None) -> list:
         query = query.filter(InstrumentBridgeReservation.plan_end > start_date)
     if end_date is not None:
         query = query.filter(InstrumentBridgeReservation.plan_start < end_date)
-    reservations = valid_bridge_reservations(
-        db, query.order_by(InstrumentBridgeReservation.plan_start),
-    )
+    reservations = query.order_by(InstrumentBridgeReservation.plan_start).all()
+    cache: dict = {}
+    _load_reservation_sources(db, reservations, cache)
+    reservations = [item for item in reservations if _is_current(db, item, cache)]
     persisted_keys = {
         (item.task_id, item.instrument_id, item.plan_start, item.plan_end)
         for item in reservations
     }
     reservations.extend(
-        item for item in active_bridge_reservation_views(db, start_date, end_date)
+        item for item in active_bridge_reservation_views(db, start_date, end_date, cache)
         if (item["task_id"], item["instrument_id"], item["plan_start"], item["plan_end"]) not in persisted_keys
     )
-    return [*reservations, *historical_bridge_reservations(db, start_date, end_date)]
+    return [*reservations, *historical_bridge_reservations(db, start_date, end_date, cache)]
 
 
-def historical_bridge_reservations(db, start_date=None, end_date=None) -> list[dict]:
+def historical_bridge_reservations(db, start_date=None, end_date=None, cache=None) -> list[dict]:
     """Build read-only bridge intervals from completed manual task execution windows."""
     query = db.query(TimeSlot).join(Task).options(
         # slot.task 和 slot.task.time_slots 在循环里都要用到。不预加载的话每条
@@ -163,7 +170,10 @@ def historical_bridge_reservations(db, start_date=None, end_date=None) -> list[d
         ))
     slots = query.order_by(TimeSlot.actual_start, TimeSlot.id).all()
     result = []
-    cache: dict = {}
+    cache = cache if cache is not None else {}
+    cache.setdefault(_SOURCE_CACHE, {}).update(
+        _source_slots_by_task(db, {slot.task_id for slot in slots})
+    )
     for slot in slots:
         bridge = _bridge_for_manual_task(db, slot, cache)
         if bridge is None:
@@ -249,6 +259,22 @@ def _source_slots_by_task(db, task_ids: set[int]) -> dict[int, list[TimeSlot]]:
     return grouped
 
 
+_SOURCE_LOOKUP = "source_lookup"
+
+
+def _load_reservation_sources(db, reservations, cache: dict) -> None:
+    task_ids = {item.task_id for item in reservations}
+    rows = db.query(TimeSlot).filter(
+        TimeSlot.task_id.in_(task_ids),
+        TimeSlot.instrument_id.is_(None),
+        TimeSlot.lifecycle_status == "active",
+        TimeSlot.status.in_(BRIDGE_SLOT_STATUSES),
+    ).all() if task_ids else []
+    cache[_SOURCE_LOOKUP] = {
+        (row.task_id, row.plan_start, row.plan_end): row for row in rows
+    }
+
+
 def _bridge_for_manual_task(db, slot: TimeSlot, cache: dict | None = None) -> tuple[TimeSlot, TimeSlot] | None:
     # 候选集只取决于负责人，与具体时间槽无关，但这里是逐槽调用的：一次甘特图
     # 请求里同一个人的那条全库扫描会被重复几十遍，实测 9 条桥接要 1.2 秒。
@@ -264,14 +290,19 @@ def _bridge_for_manual_task(db, slot: TimeSlot, cache: dict | None = None) -> tu
     source_end = max(item.plan_end for item in source_slots)
     assignee_id = slot.task.assignee_id
     by_assignee = cache.setdefault("candidates", {})
-    if assignee_id not in by_assignee:
-        by_assignee[assignee_id] = db.query(TimeSlot).join(Task).filter(
+    if "all" not in by_assignee:
+        by_assignee["all"] = db.query(TimeSlot).join(Task).options(
+            joinedload(TimeSlot.task),
+        ).filter(
             TimeSlot.lifecycle_status == "active",
             TimeSlot.status.in_(BRIDGE_SLOT_STATUSES),
             Task.requires_human.is_(True),
             Task.requires_instrument.is_(True),
         ).order_by(TimeSlot.plan_end.desc(), TimeSlot.id.desc()).all()
-    candidates = [item for item in by_assignee[assignee_id] if item.task_id != slot.task_id]
+    candidates = [
+        item for item in by_assignee["all"]
+        if item.task_id != slot.task_id
+    ]
     candidates_by_instrument: dict[int, list[TimeSlot]] = {}
     for item in candidates:
         if item.instrument_id is None:
@@ -308,14 +339,19 @@ def _bridge_for_manual_task(db, slot: TimeSlot, cache: dict | None = None) -> tu
 
 
 def _is_current(db, reservation: InstrumentBridgeReservation, cache: dict | None = None) -> bool:
-    source = db.query(TimeSlot).filter(
-        TimeSlot.task_id == reservation.task_id,
-        TimeSlot.instrument_id.is_(None),
-        TimeSlot.lifecycle_status == "active",
-        TimeSlot.status.in_(BRIDGE_SLOT_STATUSES),
-        TimeSlot.plan_start == reservation.plan_start,
-        TimeSlot.plan_end == reservation.plan_end,
-    ).first()
+    cache = cache if cache is not None else {}
+    source = cache.get(_SOURCE_LOOKUP, {}).get(
+        (reservation.task_id, reservation.plan_start, reservation.plan_end),
+    )
+    if source is None and _SOURCE_LOOKUP not in cache:
+        source = db.query(TimeSlot).filter(
+            TimeSlot.task_id == reservation.task_id,
+            TimeSlot.instrument_id.is_(None),
+            TimeSlot.lifecycle_status == "active",
+            TimeSlot.status.in_(BRIDGE_SLOT_STATUSES),
+            TimeSlot.plan_start == reservation.plan_start,
+            TimeSlot.plan_end == reservation.plan_end,
+        ).first()
     if source is None:
         return False
     bridge = _bridge_for_manual_task(db, source, cache)

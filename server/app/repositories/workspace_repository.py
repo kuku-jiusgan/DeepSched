@@ -64,7 +64,7 @@ def list_delay_logs(db, slot_ids: list[int]) -> list[AuditLog]:
             AuditLog.action == "task_delay_reported",
             AuditLog.target_id.in_(slot_ids),
         )
-        .order_by(AuditLog.created_at.desc())
+        .order_by(AuditLog.created_at.desc(), AuditLog.id.desc())
         .all()
     )
 

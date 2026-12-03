@@ -3,11 +3,14 @@
     <div class="page-header"><h2>工作日历管理</h2></div>
 
     <div class="action-bar">
-      <a-space>
-        <a-button @click="prevMonth"><LeftOutlined /></a-button>
+      <a-space wrap>
+        <a-button aria-label="上一个月" :disabled="isSyncing" @click="prevMonth"><LeftOutlined /></a-button>
         <span style="font-weight: 600; font-size: 15px; min-width: 120px; text-align: center">{{ viewYear }}年{{ viewMonth }}月</span>
-        <a-button @click="nextMonth"><RightOutlined /></a-button>
-        <a-button @click="goToday">本月</a-button>
+        <a-button aria-label="下一个月" :disabled="isSyncing" @click="nextMonth"><RightOutlined /></a-button>
+        <a-button :disabled="isSyncing" @click="goToday">本月</a-button>
+        <a-button v-operation="'sync'" type="primary" :loading="isSyncing" :disabled="loading" @click="handleSync">
+          同步今明年节假日
+        </a-button>
       </a-space>
       <span style="margin-left: auto; font-size: 12px; color: #94a3b8">
         工作日 {{ workdayCount }} · 非工作日 {{ nonWorkdayCount }}
@@ -43,8 +46,9 @@
 <script setup lang="ts">
 import { ref, computed, onMounted } from 'vue'
 import { message } from 'ant-design-vue'
+import { isAxiosError } from 'axios'
 import { LeftOutlined, RightOutlined } from '@ant-design/icons-vue'
-import { getCalendar, type CalendarDay } from '@/services/api'
+import { getCalendar, syncCalendarHolidays, type CalendarDay } from '@/services/calendarApi'
 
 interface CalCell {
   date: string; day: number; inMonth: boolean; isToday: boolean
@@ -53,6 +57,7 @@ interface CalCell {
 }
 
 const loading = ref(true)
+const isSyncing = ref(false)
 const calData = ref<CalendarDay[]>([])
 const now = new Date()
 const viewYear = ref(now.getFullYear())
@@ -129,6 +134,26 @@ async function fetchData() {
     calData.value = await getCalendar(viewYear.value, viewMonth.value)
   } catch { message.error('加载日历失败') }
   finally { loading.value = false }
+}
+
+async function handleSync() {
+  if (isSyncing.value) return
+  isSyncing.value = true
+  try {
+    const result = await syncCalendarHolidays()
+    const hasSuccess = result.results.some(item => item.status === 'success')
+    const hasFailure = result.results.some(item => item.status === 'failed')
+    if (!hasSuccess) message.error(result.detail)
+    else if (hasFailure) message.warning(result.detail)
+    else message.success(result.detail)
+    if (hasSuccess) await fetchData()
+  } catch (error: unknown) {
+    const detail = isAxiosError<{ detail?: string }>(error) ? error.response?.data?.detail : undefined
+    console.error('节假日同步失败', { status: isAxiosError(error) ? error.response?.status : undefined })
+    message.error(detail || '节假日同步失败，请重试')
+  } finally {
+    isSyncing.value = false
+  }
 }
 
 onMounted(() => { fetchData() })

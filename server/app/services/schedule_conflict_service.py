@@ -6,6 +6,7 @@ from datetime import datetime
 from sqlalchemy.orm import contains_eager
 
 from app.models import Task, TimeSlot
+from app.domain.resource_occupancy import slot_occupancy_range
 
 
 class ScheduleConflictError(Exception):
@@ -111,28 +112,7 @@ def _in_run(first: TimeSlot, second: TimeSlot, schedule_run_id: str | None) -> b
 
 
 def _effective_slot_range(slot: TimeSlot):
-    # A completed historical segment without an actual end is not a resource
-    # reservation and must not extend a completed predecessor into the future.
-    if slot.status == "completed":
-        if slot.actual_start is None or slot.actual_end is None:
-            return None
-        if slot.actual_end <= slot.actual_start:
-            return None
-        return slot.actual_start, slot.actual_end
-    if slot.actual_start:
-        if slot.plan_start > datetime.now():
-            return _planned_slot_range(slot)
-        effective_end = slot.actual_end or max(slot.plan_end, datetime.now())
-        return slot.actual_start, effective_end
-    return _planned_slot_range(slot)
-
-
-def _planned_slot_range(slot: TimeSlot) -> tuple[datetime, datetime] | None:
-    start, end = (
-        slot.plan_start.replace(second=0, microsecond=0),
-        slot.plan_end.replace(second=0, microsecond=0),
-    )
-    return (start, end) if end > start else None
+    return slot_occupancy_range(slot, datetime.now())
 
 
 def _schedule_context(slot: TimeSlot, start, end) -> dict:

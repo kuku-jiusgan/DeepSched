@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+import logging
 from datetime import date, datetime, time, timedelta
+from http.client import HTTPException as HTTPClientError
+from urllib.error import HTTPError, URLError
 
 from app.models import AuditLog, SysCalendar, Task, TimeSlot
 
 
 VALID_DAY_TYPES = {"workday", "weekend", "holiday", "compensate"}
 TIMOR_YEAR_API_URL = "http://timor.tech/api/holiday/year/{year}/"
+CALENDAR_REQUEST_TIMEOUT_SECONDS = 10
+_logger = logging.getLogger(__name__)
 
 
 class CalendarInvalidError(ValueError):
@@ -106,19 +111,8 @@ def record_calendar_fill_audit(db, year: int, created: int, operator_name: str) 
 
 
 def sync_calendar_holidays(db, year: int, operator_name: str) -> dict:
-    import json
-    import urllib.request
-
     url = TIMOR_YEAR_API_URL.format(year=year)
-    try:
-        request = urllib.request.Request(url, headers={
-            "Accept": "application/json",
-            "User-Agent": "Mozilla/5.0 (compatible; DeepSched/1.0)",
-        })
-        with urllib.request.urlopen(request, timeout=10) as response:
-            payload = json.loads(response.read().decode())
-    except Exception as exc:
-        raise CalendarInvalidError("节假日服务暂时不可用") from exc
+    payload = _fetch_calendar_payload(url)
     holidays = payload.get("holiday", {}) if payload.get("code") == 0 else {}
     if not holidays:
         raise CalendarInvalidError(f"未找到{year}年节假日数据")
@@ -144,6 +138,67 @@ def sync_calendar_holidays(db, year: int, operator_name: str) -> dict:
     ))
     db.commit()
     return {"detail": f"同步完成：补齐{created}天，更新{updated}天", "year": year}
+
+
+def sync_upcoming_calendar_holidays(db, operator_name: str, today: date | None = None) -> dict:
+    current_year = (today or date.today()).year
+    years = [current_year, current_year + 1]
+    _logger.info("手动同步节假日开始 years=%s", years)
+    results = [_sync_calendar_year(db, year, operator_name) for year in years]
+    _logger.info("手动同步节假日结束 results=%s", [(row["year"], row["status"]) for row in results])
+    detail = "；".join(f"{result['year']}年{result['detail']}" for result in results)
+    return {"detail": detail, "years": years, "results": results}
+
+
+def _sync_calendar_year(db, year: int, operator_name: str) -> dict:
+    try:
+        result = sync_calendar_holidays(db, year, operator_name)
+    except CalendarInvalidError as exc:
+        db.rollback()
+        _logger.warning("手动同步节假日失败 year=%s error=%s", year, exc)
+        return {"year": year, "status": "failed", "detail": f"同步失败：{exc}"}
+    except Exception:
+        db.rollback()
+        _logger.exception("手动同步节假日发生内部错误 year=%s", year)
+        return {"year": year, "status": "failed", "detail": "同步失败：内部错误，请查看后端日志"}
+    _logger.info("手动同步节假日完成 year=%s", year)
+    return {"year": year, "status": "success", "detail": result["detail"]}
+
+
+def _fetch_calendar_payload(url: str) -> dict:
+    import json
+    import urllib.request
+
+    request = urllib.request.Request(url, headers={
+        "Accept": "application/json",
+        "User-Agent": "Mozilla/5.0 (compatible; DeepSched/1.0)",
+    })
+    try:
+        with urllib.request.urlopen(request, timeout=CALENDAR_REQUEST_TIMEOUT_SECONDS) as response:
+            payload = json.loads(response.read().decode())
+    except (OSError, ValueError, HTTPClientError) as exc:
+        reason = exc.reason if isinstance(exc, URLError) else exc
+        _logger.warning(
+            "节假日接口请求失败 url=%s error_type=%s reason_type=%s http_status=%s",
+            url, type(exc).__name__, type(reason).__name__,
+            exc.code if isinstance(exc, HTTPError) else None,
+        )
+        raise CalendarInvalidError(_calendar_request_error(exc)) from exc
+    if not isinstance(payload, dict):
+        _logger.warning("节假日接口响应格式无效 url=%s payload_type=%s", url, type(payload).__name__)
+        raise CalendarInvalidError("节假日服务返回的数据格式无效")
+    return payload
+
+
+def _calendar_request_error(exc: Exception) -> str:
+    if isinstance(exc, HTTPError):
+        return f"节假日服务返回 HTTP {exc.code}"
+    reason = exc.reason if isinstance(exc, URLError) else exc
+    if isinstance(reason, TimeoutError):
+        return f"节假日服务请求超时（{CALENDAR_REQUEST_TIMEOUT_SECONDS}秒）"
+    if isinstance(exc, ValueError):
+        return "节假日服务返回的数据不是有效的 JSON"
+    return "无法连接节假日服务"
 
 
 def _calendar_change_impact(db, target_date: date, is_working_day: bool) -> dict:

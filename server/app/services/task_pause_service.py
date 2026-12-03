@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from app.domain.errors import DomainConflictError, DomainNotFoundError, DomainValidationError
+from app.domain.execution_time import execution_minute, execution_window
 from app.models import Task, TaskExecutionSegment, TimeSlot
 from app.services.audit_log_service import record_audit_log
 from app.services.instrument_status_service import refresh_instrument_status
@@ -10,7 +11,7 @@ from app.services.task_execution_service import predecessors_completed, start_ta
 from app.services.schedule_working_time_service import working_hours_between
 from app.services.task_progress_service import planned_task_minutes
 from app.services.task_pause_solver_service import replan_pause_switch
-from app.services.execution_segment_lifecycle_service import close_open_execution_segment
+from app.services.execution_segment_lifecycle_service import close_open_execution_segment, close_slot_execution
 from app.services.task_pause_window_service import (
     CANDIDATE_SLOT_STATUSES,
 )
@@ -66,14 +67,15 @@ def pause_and_switch_task(
     source_slot, source_task = _running_source(db, source_slot_id)
     target_slot = _validated_target(db, source_slot, target_slot_id) if target_slot_id else None
 
-    paused_at = datetime.now()
+    paused_at = execution_minute(datetime.now())
     paused_slots = _running_task_slots(db, source_slot)
     for slot in paused_slots:
         slot.status = "paused"
     # 已经按计划边界结束的时间槽不再改写：任务被按天切割产生的中间边界用的是
     # 计划时间，暂停发生在它之后，不该回头覆盖它。只有还在跑、尚未结束的时间槽
     # 才写入真实的暂停时刻。
-    source_slot.actual_end = source_slot.actual_end or paused_at
+    if source_slot.actual_end is None:
+        close_slot_execution(source_slot, paused_at)
     source_task.executed_minutes = min(
         planned_task_minutes(source_task),
         int(source_task.executed_minutes or 0)
@@ -290,12 +292,13 @@ def _close_execution_segment(
     )
     if segment:
         return
+    started_at, ended_at = execution_window(slot.actual_start, ended_at)
     db.add(TaskExecutionSegment(
-        task_id=slot.task_id,
+        task=slot.task,
         slot_id=slot.id,
         instrument_id=slot.instrument_id,
         operator_id=operator_id,
-        started_at=slot.actual_start,
+        started_at=started_at,
         ended_at=ended_at,
         end_reason="paused",
         pause_reason=reason,

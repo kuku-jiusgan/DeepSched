@@ -1,4 +1,5 @@
-﻿from app.models.models import (
+﻿from app.models.pending_approval_snapshot import PendingApprovalSnapshot
+from app.models.models import (
     User,
     ScheduleRule,
     Project, Milestone, Task, TaskDependency, TaskCapabilityRequirement,
@@ -10,3 +11,4 @@
     ScheduleRunRequest,
     SysCalendar, ScheduleCalendarSnapshot, DashboardStatsSnapshot, LabStatusSnapshot, InstrumentUtilizationSnapshot
 )
+from app.models.weekend_run import WeekendRun

@@ -2,6 +2,7 @@ from datetime import datetime
 import logging
 
 from app.domain.errors import DomainNotFoundError, DomainValidationError
+from app.domain.execution_time import execution_minute
 from app.models import Task
 from app.repositories.workspace_repository import get_task, get_time_slot
 from app.services.schedule_completion_service import complete_task_and_shift
@@ -9,6 +10,8 @@ from app.services.instrument_status_service import refresh_instrument_status
 from app.services.task_delay_status_service import mark_task_delayed
 from app.services.task_progress_service import planned_task_minutes
 from app.repositories.task_execution_repository import lock_task
+from app.services.task_execution_service import paused_task_has_no_future_slot
+from app.services.execution_segment_lifecycle_service import close_open_execution_segment, close_slot_execution
 
 
 _logger = logging.getLogger(__name__)
@@ -43,11 +46,14 @@ def complete_workspace_task(db, slot_id: int, release_instrument: bool) -> dict:
             "duplicate": True,
         }
     progress_complete = int(task.executed_minutes or 0) >= planned_task_minutes(task)
+    paused_without_future_slot = paused_task_has_no_future_slot(task)
     _logger.info(
         "complete_task_requested slot_id=%s task_id=%s task_status=%s executed_minutes=%s planned_minutes=%s release_instrument=%s",
         slot_id, task.id, task.status, task.executed_minutes, planned_task_minutes(task), release_instrument,
     )
-    if (task.status != "running" and not (task.status == "paused" and progress_complete)) or not any(
+    if (task.status != "running" and not (
+        task.status == "paused" and (progress_complete or paused_without_future_slot)
+    )) or not any(
         task_slot.actual_start is not None
         for task_slot in task.time_slots
     ):
@@ -83,8 +89,10 @@ def interrupt_workspace_task(db, slot_id: int) -> dict:
     task = get_task(db, slot.task_id)
     if task is None:
         raise DomainNotFoundError("任务不存在")
+    interrupted_at = execution_minute(datetime.now())
+    close_open_execution_segment(task, interrupted_at, "interrupted")
+    close_slot_execution(slot, interrupted_at)
     slot.status = "interrupted"
-    slot.actual_end = datetime.now()
     task.status = "blocked"
     mark_task_delayed(task)
     db.flush()

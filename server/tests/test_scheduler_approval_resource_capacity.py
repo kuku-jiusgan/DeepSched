@@ -87,13 +87,16 @@ class ApprovalResourceCapacityTest(unittest.TestCase):
         self.db.flush()
         return slot
 
-    def _generate(self, task_ids=None, **kwargs):
+    def _generate(self, task_ids=None, approval_mode="immediate", **kwargs):
         with patch("app.services.planning_problem.time_horizon", return_value=(
             self.start, self.start + timedelta(days=14), 14 * 48,
-        )):
+        )), patch("app.services.schedule_conflict_service.datetime", wraps=datetime) as conflict_clock:
+            conflict_clock.now.return_value = self.start
             return SchedulerService(self.db).generate(
                 project_ids=[self.project.id], task_ids=task_ids,
                 current_project_id=self.project.id, commit=False,
+                now=self.start,
+                approval_mode=approval_mode,
                 include_failure_diagnostics=False, solver_time_limit=5, **kwargs,
             )
 
@@ -159,18 +162,18 @@ class ApprovalResourceCapacityTest(unittest.TestCase):
     def test_immediate_approval_option_still_does_not_persist_unapproved_tasks(self):
         develop, _gate, verify = self._branch(0, self.instruments[0], self.people[0])
 
-        result = self._generate(include_pending_approval_tasks=True)
+        result = self._generate(approval_mode="immediate")
 
         self.assertEqual("ok", result["status"], result)
         self.assertEqual("scheduled", develop.status)
         self.assertEqual("waiting_external", verify.status)
         self.assertEqual(0, self.db.query(TimeSlot).filter(TimeSlot.task_id == verify.id).count())
 
-    def test_expected_approval_date_constrains_normal_schedule(self):
+    def test_expected_approval_date_constrains_forecast(self):
         _develop, gate, _verify = self._branch(0, self.instruments[0], self.people[0])
         gate.expected_approval_at = self.project.end_date
 
-        result = self._generate()
+        result = self._generate(approval_mode="forecast")
 
         self.assertEqual("error", result["status"], result)
         self.assertEqual(0, self.db.query(TimeSlot).count())

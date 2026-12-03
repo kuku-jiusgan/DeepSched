@@ -1,6 +1,7 @@
 from pydantic import BaseModel, Field, ConfigDict, field_validator, model_validator
 from typing import Literal, Optional, List
 from datetime import datetime, time
+from app.schemas.schedule_response_schemas import NightRunActualWindowOut
 
 # ---- Project ----
 _ROUNDED_HOUR_FIELDS = ("est_duration_hours", "switchover_hours")
@@ -267,7 +268,7 @@ class FaultOut(BaseModel):
     description: str
     status: str
     schedule_impact: Optional[dict] = None
-    affected_tasks: List[dict] = []
+    affected_tasks: Optional[List[dict]] = None
     model_config = ConfigDict(from_attributes=True)
 
 class InstrumentCreate(BaseModel):
@@ -322,6 +323,8 @@ class TimeSlotOut(BaseModel):
     task_actual_start: Optional[datetime] = None
     task_actual_end: Optional[datetime] = None
     is_night_run: bool = False
+    # 自动运行的实际区间独立于任务人工执行记录。
+    night_run_actual_window: NightRunActualWindowOut | None = None
     # 甘特图实际画出来的分段：把显示窗口按工作日历切开，周末和每日工作时段之外
     # 不出现色块。夜间运行的时间槽不切，因为那段时间仪器确实被占着。
     display_spans: list[tuple[datetime, datetime]] = []
@@ -329,6 +332,7 @@ class TimeSlotOut(BaseModel):
     status: str
     execution_status: str
     task_name: Optional[str] = None
+    top_level_task_name: Optional[str] = None
     task_type: Optional[str] = None
     task_status: Optional[str] = None
     delay_status: str = "not_delayed"

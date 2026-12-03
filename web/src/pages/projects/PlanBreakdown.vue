@@ -48,7 +48,7 @@
             <HolderOutlined v-if="canOperate" class="task-drag-handle" title="拖动调整同级任务顺序" />
             <span :style="{ fontWeight: record.children?.length ? 600 : 400 }">{{ record.name }}</span>
               <a-tag v-if="record.is_local_draft" color="blue" style="margin-left: 8px">未保存</a-tag>
-              <a-tag v-else-if="record.schedule_dirty" color="orange" style="margin-left: 8px">待重新排程</a-tag>
+              <a-tag v-else-if="isReschedulePending(record)" color="orange" style="margin-left: 8px">待重新排程</a-tag>
           </template>
         </a-table-column>
         <a-table-column title="类型" key="task_type" width="110" :responsive="['lg']">
@@ -164,7 +164,7 @@
             <a-form-item label="负责人" required><a-select v-model:value="tf.assignee_id" :options="userOptions" placeholder="选择" allowClear size="small" /></a-form-item>
           </a-col>
           <a-col :span="6">
-            <a-form-item label="耗时(h)" required><a-input-number v-model:value="tf.est_duration_hours" :min="0.5" :step="0.5" :max="999" :disabled="!canEditScheduleFields" size="small" style="width: 100%" /></a-form-item>
+            <a-form-item label="耗时(h)" required><a-input-number v-model:value="tf.est_duration_hours" :min="completedTaskActualHours || 0.5" :step="0.5" :max="999" :disabled="!canEditScheduleFields && !isEditingCompletedTask" size="small" style="width: 100%" /></a-form-item>
           </a-col>
           <a-col :span="6">
             <a-form-item label="切换(h)"><a-input-number v-model:value="tf.switchover_hours" :min="0" :step="0.5" :max="99" :disabled="!canEditScheduleFields" size="small" style="width: 100%" /></a-form-item>
@@ -304,20 +304,28 @@ function expandTask(taskId: number | null) {
 }
 const isEditingParent = computed(() => editingTask.value ? isParentTask(editingTask.value.id) : false)
 const canEditScheduleFields = computed(() => editingTask.value?.can_edit_schedule_fields !== false)
+const isEditingCompletedTask = computed(() => editingTask.value?.schedule_lock_status === 'completed')
+const completedTaskActualHours = computed(() => isEditingCompletedTask.value ? Number(editingTask.value?.actual_hours || 0) : 0)
 const isInstrumentRequired = computed(() => REQUIRED_INSTRUMENT_TASK_TYPES.has(tf.task_type))
 const hasLocalDrafts = computed(() => allTasks.value.some(task => task.is_local_draft))
 const { approvalGateEditOpen, approvalGateEditSubmitting, editingApprovalGate, openEditApprovalGate, closeEditApprovalGate, handleApprovalGateEditSubmit } = useApprovalGateEditor({
   allTasks, project, getAssigneeName, errorDetail,
 })
 const hasPendingPlanChanges = computed(() => allTasks.value.some(task =>
-  !task.children?.length
-  && task.schedule_dirty,
+  isReschedulePending(task),
 ))
 const parentTaskOptions = computed(() => allTasks.value.filter(t => !editingTask.value || t.id !== editingTask.value.id).map(t => ({ label: t.name, value: t.id })))
 const leafTaskOptions = computed(() => allTasks.value.filter(t => !t.children || t.children.length === 0).map(t => ({ label: t.name, value: t.id })))
 function siblingTasks(parentId: number | null) {
   return allTasks.value.filter(task => task.parent_id === parentId)
     .sort((left, right) => (left.plan_order ?? 0) - (right.plan_order ?? 0) || left.id - right.id)
+}
+function isReschedulePending(task: Task): boolean {
+  return task.schedule_dirty
+    && !task.children?.length
+    && !task.is_external_gate
+    && task.status !== 'waiting_external'
+    && task.schedule_lock_status === 'none'
 }
 function taskRowProps(record: Task) {
   return {
@@ -370,6 +378,10 @@ async function handleTaskSubmit() {
     if (!tf.task_type) { message.error('请选择任务类型'); return }
     if (!tf.assignee_id) { message.error('请选择负责人'); return }
     if (!tf.est_duration_hours || tf.est_duration_hours <= 0) { message.error('请输入预计耗时'); return }
+    if (isEditingCompletedTask.value && tf.est_duration_hours < completedTaskActualHours.value) {
+      message.error(`计划工时不能小于实际工时（${completedTaskActualHours.value.toFixed(2)} 小时）`)
+      return
+    }
     if (isInstrumentRequired.value && !tf.instrument_id) { message.error('方法开发和方法验证必须指定仪器'); return }
   }
   const payload = {

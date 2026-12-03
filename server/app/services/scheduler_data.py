@@ -13,12 +13,12 @@ def load_scheduler_data(
     excluded_task_ids: set[int] | None = None,
     replan_task_ids: set[int] | None = None,
     occupancy_project_ids: set[int] | None = None,
+    occupancy_resource_scoped: bool = False,
+    include_pending_approval_tasks: bool = False,
 ):
     child_parent_ids = select(Task.parent_id).where(Task.parent_id.isnot(None))
-    # 状态为 waiting_external 且有前置的任务也要载入：它们等的是外部事件，
-    # 但活是真实要做的。其中"等方案签批"的任务参与资源和依赖建模，校验结题日
-    # 前能否做完；持久化时跳过它们，签批前不生成正式占用。外部签批节点本身
-    # 始终排除，它不占用仪器与人员。
+    # waiting_external 候选交由签批范围服务判断：正式排程排除未签批下游，
+    # 预测和产能校验保留其工时。签批节点本身不占用仪器与人员。
     # 暂停和中断的任务也要载入求解：它们只是现在没在做，位置照样该参与重排，
     # 不载入的话它们的时间槽就钉死在原地，别的任务只能绕着排。状态由
     # scheduler_persistence 保住，不会被改写成待排。
@@ -37,10 +37,11 @@ def load_scheduler_data(
     ).options(
         selectinload(Task.project),
         selectinload(Task.milestone),
+        selectinload(Task.parent).selectinload(Task.parent),
         # 建依赖关系时要读 dependency.predecessor，只预加载 predecessors 是不够的
         # ——每个任务的每条依赖各会再发一条 SQL 去取前置任务，递归穿过签批门时
         # 还会逐层放大。写法照 approval_gate_query_service 里已有的那条。
-        selectinload(Task.predecessors).joinedload(TaskDependency.predecessor),
+        selectinload(Task.predecessors).joinedload(TaskDependency.predecessor).selectinload(Task.parent).selectinload(Task.parent),
         selectinload(Task.capability_requirements),
     )
     if project_ids:
@@ -50,9 +51,8 @@ def load_scheduler_data(
     if excluded_task_ids:
         query = query.filter(~Task.id.in_(excluded_task_ids))
     tasks = query.order_by(Task.priority_weight.desc(), Task.created_at, Task.id).all()
-    # 凡是有任务参与本次求解的项目（含被插单挤动的低优先级项目），其签批后
-    # 工时都必须一并计入，否则被挪动的项目会因为这段工时不可见而显得按期。
-    occupancy_tasks = _load_unapproved_downstream_tasks(
+    # 只有预测和产能校验补齐未签批分支。正式排程不能由预测需求扩大占用。
+    occupancy_tasks = load_unapproved_downstream_tasks(
         db,
         occupancy_project_ids={
             *(occupancy_project_ids or ()),
@@ -60,7 +60,8 @@ def load_scheduler_data(
         },
         loaded_task_ids={task.id for task in tasks},
         excluded_task_ids=excluded_task_ids,
-    )
+        resource_scope_tasks=tasks if occupancy_resource_scoped else None,
+    ) if include_pending_approval_tasks else []
     tasks.extend(occupancy_tasks)
 
     return tasks, load_instruments(db)
@@ -82,18 +83,19 @@ def load_instruments(db) -> list[Instrument]:
 INACTIVE_PROJECT_STATUSES = ("completed", "cancelled", "archived")
 
 
-def _load_unapproved_downstream_tasks(
+def load_unapproved_downstream_tasks(
     db,
     occupancy_project_ids: set[int] | None,
     loaded_task_ids: set[int],
     excluded_task_ids: set[int] | None = None,
+    resource_scope_tasks: list[Task] | None = None,
 ):
     """按 task_ids 求解时，补齐本次所涉项目中状态为 waiting_external 的任务。
 
     主查询按 task_ids 收窄后会漏掉同项目里其他等待外部事件的任务，它们同样要
     占用仪器与人员，漏掉会让产能看起来比实际宽松。
 
-    正式排程与立即签批探测都按真实资源和依赖建模这些任务；签批前不生成正式槽。
+    预测与立即签批探测按真实资源和依赖建模这些任务；签批前不生成正式槽。
     未提供预计签批时间时，不额外假设等待时长；立即签批探测忽略预计签批时间。
 
     范围是"本次求解实际涉及的项目"，而不是全厂：与本次排程无关的项目若也
@@ -121,7 +123,29 @@ def _load_unapproved_downstream_tasks(
         query = query.filter(~Task.id.in_(loaded_task_ids))
     if excluded_task_ids:
         query = query.filter(~Task.id.in_(excluded_task_ids))
-    return query.order_by(Task.created_at, Task.id).all()
+    tasks = query.order_by(Task.created_at, Task.id).all()
+    if resource_scope_tasks is None:
+        return tasks
+    instrument_ids = {
+        int(instrument_id)
+        for task in resource_scope_tasks
+        for instrument_id in (task.instrument_ids or [])
+    }
+    assignee_ids = {
+        task.assignee_id
+        for task in resource_scope_tasks
+        if task.requires_human and task.assignee_id is not None
+    }
+    return [
+        task for task in tasks
+        if (
+            task.requires_instrument
+            and instrument_ids.intersection(task.instrument_ids or [])
+        ) or (
+            task.requires_human
+            and task.assignee_id in assignee_ids
+        )
+    ]
 
 
 def load_task_children(db, tasks) -> dict[int, list[int]]:

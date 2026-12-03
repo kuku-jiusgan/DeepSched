@@ -87,10 +87,7 @@ function planSection(overruns: PauseSwitchOverrun[]) {
   ])
 }
 
-/** 归结不到结题日期的两种收场：求解器证明了放开也排不下，或者压根没算出结论。
-
-    没有结论时必须说没有结论。把一次超时说成"排程约束冲突"，或者随便挑个项目
-    让人去延期，都是拿没验证过的判断冒充结论——这正是这次要改掉的毛病。 */
+/** 失败原因由后端诊断提供，保留本次计算窗口和求解器信息。 */
 function plainContent(failure: PauseSwitchFailure) {
   const conflict = failure.kind === 'scheduling_conflict'
   return h('div', { class: 'schedule-failure-content' }, [
@@ -98,9 +95,10 @@ function plainContent(failure: PauseSwitchFailure) {
     switchSection(failure),
     h('section', { class: 'schedule-failure-section' }, [
       h('h3', '失败原因'),
-      h('div', { class: 'schedule-failure-plain' }, conflict
-        ? '放开全部项目结题日期后，这次切换仍然排不下——卡住的不是结题日期，改项目日期解决不了。'
-        : '未能在限定时间内判定这次切换的失败原因，因此不给出调整方案。'),
+      h('div', { class: 'schedule-failure-plain' }, failure.reason),
+      failure.planning_end_at
+        ? h('div', { class: 'schedule-failure-empty' }, `计算窗口结束：${failure.planning_end_at}`)
+        : null,
       failure.solver_message
         ? h('div', { class: 'schedule-failure-empty' }, `求解器原始信息：${failure.solver_message}`)
         : null,

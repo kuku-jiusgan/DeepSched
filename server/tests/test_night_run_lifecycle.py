@@ -7,6 +7,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app.core.database import Base
 from app.domain.errors import DomainConflictError
+from app.domain.night_run import night_slot_actual_window
 from app.models import Instrument, Project, Task, TaskExecutionSegment, TaskNightRun, TimeSlot, User
 from app.services.night_run_lifecycle_service import advance_night_runs
 from app.services.schedule_night_run_service import record_night_run, ScheduleNightRunInvalidError
@@ -114,6 +115,51 @@ def test_read_status_expires_without_waiting_for_worker(night_context):
         night.lifecycle_status = "superseded"
         night.status = "cancelled"
         assert _slot_execution_status(night, task) == "cancelled"
+
+
+@pytest.mark.parametrize(
+    ("boundary", "offset", "status", "has_start", "has_end"),
+    [
+        ("start", -1, "scheduled", False, False),
+        ("start", 0, "running", True, False),
+        ("end", -1, "running", True, False),
+        ("end", 0, "completed", True, True),
+        ("end", 3600, "completed", True, True),
+    ],
+)
+def test_api_night_actual_window_follows_automatic_boundaries(
+    night_context, boundary, offset, status, has_start, has_end,
+):
+    from app.api.schedules import _enrich_slot
+
+    db, task, source, night, _, _ = night_context
+    boundary_time = night.plan_start if boundary == "start" else night.plan_end
+    with patch("app.api.schedules.datetime") as clock:
+        clock.now.return_value = boundary_time + timedelta(seconds=offset)
+        output = _enrich_slot(night, db)
+
+    expected_start = night.plan_start if has_start else None
+    expected_end = night.plan_end if has_end else None
+    assert output.status == output.execution_status == status
+    assert output.night_run_actual_window.start == expected_start
+    assert output.night_run_actual_window.end == expected_end
+    assert output.model_dump(mode="json")["night_run_actual_window"] == {
+        "start": expected_start.isoformat() if expected_start else None,
+        "end": expected_end.isoformat() if expected_end else None,
+    }
+    assert output.task_actual_start == source.actual_start
+    assert output.task_actual_end is None
+    assert night.actual_start is night.actual_end is None
+    assert task.status == source.status == "running"
+    assert task.execution_segments[0].ended_at is None
+
+
+def test_cancelled_night_does_not_report_automatic_actual_times(night_context):
+    _, _, source, night, _, _ = night_context
+    night.lifecycle_status = "superseded"
+    night.status = "cancelled"
+    assert night_slot_actual_window(night, night.plan_end) == {"start": None, "end": None}
+    assert night_slot_actual_window(source, night.plan_end) is None
 
 
 def test_short_today_and_future_slots_remain_ineligible(night_context):

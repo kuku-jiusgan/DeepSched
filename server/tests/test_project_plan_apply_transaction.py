@@ -7,6 +7,7 @@ from app.schemas.schemas import ProjectPlanApplyResponse
 from app.services.project_plan_apply_service import (
     _execute_replan,
     _has_approved_gate_predecessor,
+    _no_changes_message,
     _preview_plan_insert,
     ProjectPlanInvalidError,
     apply_project_plan,
@@ -23,6 +24,22 @@ from sqlalchemy.orm import sessionmaker
 
 
 class ProjectPlanApplyTransactionTest(unittest.TestCase):
+    def test_no_changes_explains_waiting_external_downstream(self):
+        parent = SimpleNamespace(
+            id=1, parent_id=None, status="pending", is_external_gate=False,
+        )
+        waiting = SimpleNamespace(
+            id=2, parent_id=1, status="waiting_external", is_external_gate=False,
+        )
+        gate = SimpleNamespace(
+            id=3, parent_id=1, status="waiting_external", is_external_gate=True,
+        )
+
+        self.assertEqual(
+            "当前没有可直接排程的任务，未签批下游将在方案签批后自动排程",
+            _no_changes_message([parent, waiting, gate]),
+        )
+
     def test_replan_clears_dirty_markers_for_all_touched_projects(self):
         engine = create_engine("sqlite:///:memory:")
         Base.metadata.create_all(engine)

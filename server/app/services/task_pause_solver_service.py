@@ -4,17 +4,18 @@ import logging
 from datetime import datetime
 
 from app.domain.errors import DomainConflictError
-from app.models import TimeSlot
+from app.models import Task, TimeSlot
 from app.services.resource_replan_service import replan_resource_closure
 from app.services.schedule_slot_change_log_service import supersede_slot
 from app.services.task_pause_horizon_service import solver_horizon_end
+from app.services.execution_segment_lifecycle_service import close_slot_execution
 from app.services.task_pause_switch_context_service import (
     PauseSwitchContext, build_pause_switch_context,
 )
 
 
 _logger = logging.getLogger(__name__)
-# 完整任务范围包含待签批分支；8 秒可能在首个可行解出现之前结束。
+# 切换重排保留 30 秒预算，避免在首个可行解出现前结束。
 SWITCH_SOLVER_TIME_LIMIT = 30.0
 
 
@@ -33,7 +34,7 @@ def replan_pause_switch(
     savepoint = db.begin_nested()
     try:
         apply_switch_anchors(db, context, source_slot, target_slot)
-        result = run_switch_replan(db, context)
+        result = _replan_without_deadlines(db, context)
         if result.get("status") == "ok":
             savepoint.commit()
             return context.switch_time
@@ -43,6 +44,21 @@ def replan_pause_switch(
             savepoint.rollback()
         raise
     raise _switch_failure(db, source_slot, target_slot, started_at, result)
+
+
+def _replan_without_deadlines(db, context: PauseSwitchContext) -> dict:
+    """本次切换允许超出结题日期，覆盖完整工时窗口，不修改项目日期。"""
+    horizon_end = solver_horizon_end(db, context, relax_project_deadlines=True)
+    project_ids = {
+        project_id for (project_id,) in db.query(Task.project_id).filter(
+            Task.id.in_(context.task_ids),
+        ).distinct().all()
+    }
+    return run_switch_replan(
+        db, context,
+        project_end_date_overrides={project_id: horizon_end for project_id in project_ids},
+        planning_end_at=horizon_end,
+    )
 
 
 def apply_switch_anchors(
@@ -152,7 +168,7 @@ def _prepare_switch_anchors(
 ) -> None:
     historical_source_start = source_slot.actual_start or switch_time
     if source_slot.actual_end is None:
-        source_slot.actual_end = switch_time
+        close_slot_execution(source_slot, switch_time)
     source_slot.task.status = "paused"
     source_slot.plan_start = min(historical_source_start, switch_time)
     source_slot.plan_end = switch_time

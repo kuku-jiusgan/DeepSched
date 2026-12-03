@@ -21,7 +21,7 @@
 | 主题 | 业务规则 | 当前实现 | 状态 |
 | --- | --- | --- | --- |
 | 项目结题日期 | 是与客户约定的合同日期，排不下必须失败 | `project_window` 把项目开始、结题时间作为正式任务硬边界 | 一致 |
-| 未签批下游 | 计入项目能否按期完成的测算，签批前不占具体时间轴 | 按真实资源和依赖参与临时求解，落库时跳过未签批下游 | 一致 |
+| 未签批下游 | 独立预测项目完工风险，签批前不占正式时间轴 | 正式求解排除未签批下游；预测与交期校验复用资源和依赖规则 | 一致 |
 | 暂停/中断任务 | 位置可重排；状态和已经完成的有效工时必须保留 | 会重新进入求解，落库时保留 `paused/interrupted` 状态并只排剩余工时 | 一致 |
 | 暂停切换 | 接替任务必须第一个开始 | 场景传入 `first_start_task_id` 硬约束 | 一致 |
 | 切换完成 | 接替任务完成后不自动恢复原任务 | 原任务保持暂停，继续由人手动操作 | 一致 |
@@ -216,7 +216,7 @@ API 路由集中在 [schedules.py](server/app/api/schedules.py)、[project_plan_
 | 跨项目切换 | 同一仪器在不同项目任务之间预留准备时间 | [scheduler_cross_project_setup.py](server/app/services/scheduler_cross_project_setup.py)；默认 0.5 小时，可由约束规则控制 |
 | 固定与保护槽 | 冻结槽及已有真实开始、尚未结束的槽占用既有资源 | [scheduler_fixed_slots.py](server/app/services/scheduler_fixed_slots.py)；真正运行中的事实段不可被重排覆盖 |
 | 桥接占机 | 人工任务被同负责人、同一兼容仪器的前后仪器任务夹住时，人工期间仪器保持占用 | [scheduler_instrument_bridging.py](server/app/services/scheduler_instrument_bridging.py)；落库后另有桥接重建算法 |
-| 未签批下游 | 签批后任务按真实资源和依赖测算，签批前不落正式槽 | [approval_gate_graph_service.py](server/app/services/approval_gate_graph_service.py)、[schedule_action_plan.py](server/app/services/schedule_action_plan.py)；临时求解位置不形成正式资源预留 |
+| 未签批下游 | 正式排程排除；独立预测按真实资源和依赖测算 | [scheduler_approval_scope.py](server/app/services/scheduler_approval_scope.py)、[approval_gate_graph_service.py](server/app/services/approval_gate_graph_service.py)；预测不阻挡已签批任务 |
 | 暂停切换第一开始 | 接替任务不得晚于受影响闭包内其他任务开始 | 场景通过 `first_start_task_id` 建模；失败时不降级为普通优先级 |
 | 保留执行状态 | 暂停/中断任务可移动，但新槽与任务继续保持暂停/中断状态 | 已完成有效工时从剩余工作量扣除，不从头排 |
 
@@ -235,6 +235,12 @@ API 路由集中在 [schedules.py](server/app/api/schedules.py)、[project_plan_
 ### 6.3 暂停任务可移动
 
 `paused` 和 `interrupted` 任务会重新进入模型。排程必须保住的是执行状态、已经完成的有效工时和真实执行段，而不是原时间槽位置。真正运行中的事实段以及冻结/固定占用才受到位置保护。
+
+### 6.4 提前开始与资源队列保护
+
+已有实际开始、尚未结束的时间槽，从实际开始时间占用到计划结束时间与计算时刻中的较晚者。即使计划开始仍在未来，也不能忽略当前实际占用。求解器、冲突检查和开始执行校验共用 [resource_occupancy.py](server/app/domain/resource_occupancy.py) 的规则。
+
+仪器队列保护按时间槽字段判断，兼容数据库实体与求解值对象。受保护任务仍有后续固定槽时，新任务必须排在这些槽结束之后。开始执行前校验人员、仪器和后续槽的冲突，失败由接口事务整体回滚。甘特图使用已记录的实际开始时间，并保留原计划供详情核对。
 
 ## 7. 目标函数与优先级
 
@@ -272,9 +278,11 @@ API 路由集中在 [schedules.py](server/app/api/schedules.py)、[project_plan_
 1. **必须计入能否按合同日期完工的测算**，否则签批前会虚假显示项目健康；
 2. **不能占用具体人员、仪器和时间槽**，因为实际签批时间尚未发生。
 
-当前主链通过 [approval_gate_graph_service.py](server/app/services/approval_gate_graph_service.py) 标记未签批下游，保留这些任务参与人员、仪器、工作日历和前置依赖建模，由 [schedule_action_plan.py](server/app/services/schedule_action_plan.py) 在落库时跳过它们。不同资源上的分支可以并行，共享资源的分支仍受容量约束；不再把整个项目的后续工时串行相加、统一提前所有任务的完工上界。
+主链通过 [scheduler_approval_scope.py](server/app/services/scheduler_approval_scope.py) 区分三种求解范围。正式排程使用 `approval_mode="formal"`，依据签批依赖排除未签批下游。即使历史任务状态为 `pending`，也不能绕过未签批的上游方案。项目计划顺序只作用于本次可执行任务，未签批分支不预占正式位置。明确选择仍依赖未签批方案的任务时返回错误。
 
-未提供预计签批时间时，测算不额外假设等待时长；提供了预计时间时，正常求解将其作为下游开始下界，立即签批探测忽略该预计时间。临时解不会改变等待状态、生成正式下游时间槽或预留桥接占用。正式签批由 [approval_gate_schedule_service.py](server/app/services/approval_gate_schedule_service.py) 在同一事务中创建或激活下游任务并执行正式排程。正式求解失败时，回滚试排改动和签批状态，只保留可重试的失败信息。
+后台预测使用 `approval_mode="forecast"`，在已有正式占用的基础上评估未签批工时，不移动正式任务。预测保留预计签批时间，允许结果超过结题日以显示风险。独立交期校验使用 `approval_mode="immediate"`，忽略预计签批时间，检查相关工时能否按期完成。不同资源分支仍可并行，共享资源分支仍受容量约束。预测和校验不改变等待状态，不生成正式下游时间槽。
+
+正式保存和签批不以“假设全部立即签批”的校验作为排程前提。正式资源让位范围只根据可执行任务扩展，未签批分支不牵动其他资源队列。可顺延任务仍按原有优先级和保护规则筛选，运行或冻结占用受到保护。正式签批由 [approval_gate_schedule_service.py](server/app/services/approval_gate_schedule_service.py) 在同一事务中完成签批与下游排程；正式求解失败时回滚，并保留具体失败信息。
 
 `project_completion_projection_service.py` 还提供按依赖和工作日历向前推演的完工预测；它不等价于考虑全局资源竞争的 CP-SAT 权威解，只能用于诊断或外围预测。
 

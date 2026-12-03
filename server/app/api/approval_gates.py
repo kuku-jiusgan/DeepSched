@@ -7,6 +7,7 @@ from app.api.users import auth_token, get_current_user
 from app.core.database import get_db
 from app.schemas.approval_gate_schemas import (
     PendingApprovalSegmentOut,
+    PendingApprovalSnapshotOut,
     ApprovalGateActionOut,
     ApprovalGateApprove,
     ApprovalGateCreate,
@@ -14,7 +15,9 @@ from app.schemas.approval_gate_schemas import (
     ApprovalGateOut,
     ApprovalGateSubmit,
 )
-from app.services.pending_approval_forecast_service import pending_approval_segments
+from app.services.pending_approval_snapshot_service import (
+    get_pending_approval_snapshot, retry_pending_approval_snapshot,
+)
 from app.services.approval_gate_service import (
     ApprovalGateInvalidError,
     ApprovalGateNotFoundError,
@@ -56,9 +59,21 @@ def list_gates(
 
 @router.get("/approval-gates/pending-forecast", response_model=list[PendingApprovalSegmentOut])
 def pending_approval_forecast(token: str = Depends(auth_token), db: Session = Depends(get_db)):
-    """各仪器上"等签批通过才会排入"的工时，按工作日历铺成时间段。"""
+    """兼容现有调用方，只读取持久化预测。"""
     get_current_user(token, db)
-    return pending_approval_segments(db)
+    return get_pending_approval_snapshot(db).segments
+
+
+@router.get("/approval-gates/pending-forecast/snapshot", response_model=PendingApprovalSnapshotOut)
+def forecast_snapshot(token: str = Depends(auth_token), db: Session = Depends(get_db)):
+    get_current_user(token, db)
+    return get_pending_approval_snapshot(db)
+
+
+@router.post("/approval-gates/pending-forecast/refresh", response_model=PendingApprovalSnapshotOut, status_code=202)
+def refresh_forecast(token: str = Depends(auth_token), db: Session = Depends(get_db)):
+    get_current_user(token, db)
+    return retry_pending_approval_snapshot(db)
 
 
 @router.get("/approval-gates/{gate_id}", response_model=ApprovalGateOut)

@@ -14,6 +14,7 @@ export interface AgendaItem {
   task_status: string
   slot_status: string
   execution_status: string
+  can_report_delay: boolean
   project_id: number
   project_code: string
   project_name: string

@@ -4,20 +4,18 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import and_, or_
+from sqlalchemy import or_
 from sqlalchemy.orm import joinedload, selectinload
 
 from app.models import Project, Task, TaskDependency, User
 from app.schemas.approval_gate_schemas import ApprovalGateListOut, ApprovalGateOut
 from app.services.approval_gate_access_service import (
-    APPROVAL_WORKSPACE_ALL_VIEW_ROLES,
     gate_or_404,
-    is_project_member,
 )
 from app.services.approval_gate_errors import ApprovalGateNotFoundError
 from app.services.approval_gate_presentation_service import gate_out, naive_datetime
 from app.services.project_access_service import FULL_PROJECT_ACCESS_ROLES, can_view_project
-from app.services.user_role_service import has_any_role, has_role
+from app.services.user_role_service import has_any_role
 
 
 def list_approval_gates(
@@ -42,16 +40,8 @@ def list_approval_gates(
         selectinload(Task.project).selectinload(Project.tasks).selectinload(Task.assignee),
         selectinload(Task.predecessors).joinedload(TaskDependency.predecessor),
     ).filter(Task.is_external_gate.is_(True), Task.project_id.isnot(None))
-    if workspace_only:
-        if not has_any_role(user, APPROVAL_WORKSPACE_ALL_VIEW_ROLES):
-            gates_query = gates_query.filter(or_(
-                Task.assignee_id == user.id,
-                Task.project.has(Project.manager_id == user.id),
-                Task.project.has(Project.tasks.any(and_(
-                    Task.assignee_id == user.id,
-                    Task.is_external_gate.is_(False),
-                ))),
-            ))
+    if workspace_only and not has_any_role(user, {"系统管理员"}):
+        gates_query = gates_query.filter(Task.assignee_id == user.id)
     elif not has_any_role(user, FULL_PROJECT_ACCESS_ROLES):
         gates_query = gates_query.filter(or_(
             Task.project.has(Project.manager_id == user.id),
@@ -79,14 +69,7 @@ def list_approval_gates(
         Task.submitted_at.desc(), Task.id.desc()
     ).all()
     if workspace_only:
-        visible = [
-            gate for gate in gates
-            if gate.project and (
-                any(has_role(user, role) for role in APPROVAL_WORKSPACE_ALL_VIEW_ROLES)
-                or gate.assignee_id == user.id
-                or is_project_member(gate.project, user)
-            )
-        ]
+        visible = [gate for gate in gates if gate.project]
     else:
         visible = [gate for gate in gates if gate.project and can_view_project(gate.project, user)]
     all_items = [gate_out(db, gate, user) for gate in visible]

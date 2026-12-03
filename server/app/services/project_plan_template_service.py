@@ -17,7 +17,7 @@ TEMPLATE_STEPS = [
     ("报告撰写", "ZXBG_001", Decimal("0.05"), False),
 ]
 # 方案签批之后才落地排程的任务。签批前它们不生成时间槽，但必须作为占用
-# 任务参与求解（见 scheduler_data._load_unapproved_downstream_tasks），
+# 任务参与求解（见 scheduler_data.load_unapproved_downstream_tasks），
 # 否则这段工时在签批前不可见，项目完工时间与延期判断都会偏乐观。
 POST_APPROVAL_STEPS = TEMPLATE_STEPS[2:]
 

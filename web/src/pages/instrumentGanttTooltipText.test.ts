@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import {
   bridgeActualRangeText,
+  nightRunActualEndText,
+  nightRunActualStartText,
   showsExecutionSections,
   slotActualRangeText,
   slotPlanRangeText,
@@ -50,6 +52,32 @@ describe('仪器甘特图悬浮框时间文案', () => {
     const item = slot({ task_actual_end: '2026-09-05T17:20:10', task_status: 'completed' })
 
     expect(taskActualEndText(item)).toBe('09-05 17:20:10')
+  })
+
+  it('夜间运行按后端提供的自动起止时间显示，不读取整个任务的完成状态', () => {
+    const item = slot({
+      is_night_run: true,
+      task_status: 'running',
+      task_actual_end: null,
+      night_run_actual_window: {
+        start: '2026-09-02T20:00:00',
+        end: '2026-09-03T04:00:00',
+      },
+    })
+    const window = item.night_run_actual_window!
+
+    expect(nightRunActualStartText(window)).toBe('09-02 20:00:00')
+    expect(nightRunActualEndText(window)).toBe('09-03 04:00:00')
+  })
+
+  it('夜间运行在开始前和运行中不显示尚未发生的结束时间', () => {
+    const scheduled = { start: null, end: null }
+    const running = { start: '2026-09-02T20:00:00', end: null }
+
+    expect(nightRunActualStartText(scheduled)).toBe('未开始')
+    expect(nightRunActualEndText(scheduled)).toBe('未开始')
+    expect(nightRunActualStartText(running)).toBe('09-02 20:00:00')
+    expect(nightRunActualEndText(running)).toBe('运行中')
   })
 
   it('本段实际按这一条时间槽算，未开始和进行中各有文案', () => {

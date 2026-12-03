@@ -1,8 +1,4 @@
-"""待签批工时的预测铺排规则。
-
-签批哪天通过没有依据，这些工时不占具体时间轴位置。但为了让人看出它们大致占到
-哪一天，甘特图会在已排工作之后铺出预测块——铺的位置必须站得住脚。
-"""
+"""待签批预测遵守正式排程约束，并使用可用空闲时段。"""
 
 import unittest
 from datetime import datetime, timedelta
@@ -13,6 +9,7 @@ from sqlalchemy.orm import sessionmaker
 from app.core.database import Base
 from app.models import Instrument, Project, Task, TaskDependency, TimeSlot
 from app.services.pending_approval_forecast_service import pending_approval_segments
+from app.services.schedule_rule_service import sync_rules
 
 
 class PendingApprovalForecastTest(unittest.TestCase):
@@ -20,6 +17,7 @@ class PendingApprovalForecastTest(unittest.TestCase):
         engine = create_engine("sqlite:///:memory:")
         Base.metadata.create_all(engine)
         self.db = sessionmaker(bind=engine)()
+        sync_rules(self.db)
         monday = datetime.now() + timedelta(days=1)
         while monday.weekday() != 0:
             monday += timedelta(days=1)
@@ -34,7 +32,7 @@ class PendingApprovalForecastTest(unittest.TestCase):
     def tearDown(self):
         self.db.close()
 
-    def _build(self, code: str, with_slot: bool, assignee_id: int | None = None, with_report: bool = False):
+    def _build(self, code: str, with_slot: bool, assignee_id: int | None = 1, with_report: bool = False, develop_hour: int = 8):
         project = Project(
             code=code, name=code, estimated_hours=20,
             start_date=self.monday, end_date=self.monday + timedelta(days=30),
@@ -75,8 +73,8 @@ class PendingApprovalForecastTest(unittest.TestCase):
             self.db.add(TimeSlot(
                 task_id=develop.id, instrument_id=self.instrument.id,
                 schedule_run_id="r",
-                plan_start=self.monday.replace(hour=8, minute=30),
-                plan_end=self.monday.replace(hour=12, minute=30),
+                plan_start=self.monday.replace(hour=develop_hour, minute=30),
+                plan_end=self.monday.replace(hour=develop_hour + 4, minute=30),
                 tier="confirmed", status="scheduled", lifecycle_status="active",
             ))
         self.db.flush()
@@ -99,6 +97,23 @@ class PendingApprovalForecastTest(unittest.TestCase):
         self.assertGreaterEqual(
             segments[0]["plan_start"], self.monday.replace(hour=12, minute=30),
         )
+
+    def test_forecast_starts_after_the_instrument_last_formal_slot(self):
+        """待签批预测不能填入同一仪器正式时间槽之间的空档。"""
+        project = self._build("FORMAL-TAIL", with_slot=True)
+        task = self.db.query(Task).filter_by(project_id=project.id, name="方法开发").one()
+        formal_end = self.monday + timedelta(days=4, hours=16)
+        self.db.add(TimeSlot(
+            task_id=task.id, instrument_id=self.instrument.id, schedule_run_id="later",
+            plan_start=formal_end - timedelta(hours=4), plan_end=formal_end,
+            tier="confirmed", status="scheduled", lifecycle_status="active",
+        ))
+        self.db.flush()
+
+        segments = pending_approval_segments(self.db)
+
+        self.assertTrue(segments)
+        self.assertGreaterEqual(min(item["plan_start"] for item in segments), formal_end)
 
     def test_forecast_is_split_per_working_day(self):
         """8 小时接在 12:30 之后，当天只剩 7.5 小时，必须跨到次日。"""
@@ -142,7 +157,7 @@ class PendingApprovalBridgeRuleTest(PendingApprovalForecastTest):
 
     def test_non_instrument_task_bridges_when_another_project_follows(self):
         self._build("AAA", with_slot=True, assignee_id=1, with_report=True)
-        self._build("BBB", with_slot=True, assignee_id=1)
+        self._build("BBB", with_slot=True, assignee_id=1, develop_hour=12)
 
         segments = pending_approval_segments(self.db)
         bridged = [s for s in segments if s["task_name"] == "报告撰写"]
@@ -152,7 +167,7 @@ class PendingApprovalBridgeRuleTest(PendingApprovalForecastTest):
 
     def test_no_bridge_when_the_following_task_has_another_assignee(self):
         self._build("AAA", with_slot=True, assignee_id=1, with_report=True)
-        self._build("BBB", with_slot=True, assignee_id=2)
+        self._build("BBB", with_slot=True, assignee_id=2, develop_hour=12)
 
         names = {s["task_name"] for s in pending_approval_segments(self.db)}
 
@@ -171,6 +186,7 @@ class PendingApprovalBranchBoundTest(unittest.TestCase):
         engine = create_engine("sqlite:///:memory:")
         Base.metadata.create_all(engine)
         self.db = sessionmaker(bind=engine)()
+        sync_rules(self.db)
         monday = datetime.now() + timedelta(days=1)
         while monday.weekday() != 0:
             monday += timedelta(days=1)

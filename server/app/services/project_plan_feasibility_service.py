@@ -15,6 +15,7 @@ def validate_immediate_approval_feasibility(
     scheduler=None,
     solver_time_limit: float | None = None,
     planning_end_at: datetime | None = None,
+    resource_scoped_occupancy: bool = False,
 ) -> None:
     """Probe the replan with pending approval work treated as immediate."""
     # 检测任务是独立任务，不包含普通项目的方案签批门；将其纳入“立即签批”
@@ -43,12 +44,13 @@ def validate_immediate_approval_feasibility(
             released_slot_ids=released_slot_ids,
             commit=False,
             feasibility_only=True,
-            include_pending_approval_tasks=True,
+            approval_mode="immediate",
             emit_advance_notifications=False,
             include_failure_diagnostics=True,
             solver_time_limit=30.0 if solver_time_limit is None else solver_time_limit,
             planning_end_at=planning_end_at,
             occupancy_project_ids=occupancy_project_ids,
+            occupancy_resource_scoped=resource_scoped_occupancy,
         )
     finally:
         probe_savepoint.rollback()

@@ -21,6 +21,8 @@ import logging
 from datetime import datetime, timedelta
 
 from app.models import Task, TaskExecutionSegment, TimeSlot
+from app.domain.execution_time import execution_minute
+from app.services.execution_segment_lifecycle_service import close_open_execution_segment, close_slot_execution
 from app.services.schedule_working_time_service import working_hours_between
 from app.services.scheduler_helpers import TIME_UNIT_MINUTES
 from app.services.task_execution_service import (
@@ -42,6 +44,7 @@ def interrupt_running_tasks_on_instrument(
     reason: str,
 ) -> list[Task]:
     """把这台仪器上还没结束的执行流水在故障时刻收口并暂停任务，返回被暂停的任务。"""
+    interrupted_at = execution_minute(interrupted_at)
     segments = _open_segments_on_instrument(db, instrument_id)
     for segment in segments:
         _interrupt_task(db, segment, instrument_id, interrupted_at, reason)
@@ -81,6 +84,7 @@ def resume_fault_interrupted_tasks(
     有一个任务在做，所以正常只会恢复一个；万一有第二个，它会被"仪器上还有任务
     没结束"挡住，那时保持暂停并记日志，不能让整个故障关闭失败。
     """
+    resumed_at = execution_minute(resumed_at)
     resumed = []
     for task in _resumable_tasks(db, task_ids):
         slot = _resume_slot(task, resumed_at)
@@ -94,7 +98,6 @@ def resume_fault_interrupted_tasks(
                 db,
                 slot.id,
                 operator_id,
-                allow_queue_insert=True,
                 advance_schedule=True,
                 started_at=resumed_at,
             )
@@ -143,7 +146,7 @@ def _fault_interrupted_segments(
         .filter(
             TaskExecutionSegment.instrument_id == instrument_id,
             TaskExecutionSegment.end_reason == INTERRUPT_END_REASON,
-            TaskExecutionSegment.ended_at >= reported_at,
+            TaskExecutionSegment.ended_at >= execution_minute(reported_at),
         )
         .order_by(TaskExecutionSegment.ended_at, TaskExecutionSegment.id)
         .all()
@@ -172,11 +175,9 @@ def _interrupt_task(
     reason: str,
 ) -> None:
     task = segment.task
+    close_open_execution_segment(task, interrupted_at, INTERRUPT_END_REASON, reason)
     _accrue_executed_minutes(db, task, segment, interrupted_at)
     _close_started_slots(db, task, instrument_id, interrupted_at)
-    segment.ended_at = interrupted_at
-    segment.end_reason = INTERRUPT_END_REASON
-    segment.pause_reason = reason
     task.status = "paused"
 
 
@@ -209,7 +210,7 @@ def _close_started_slots(
     for slot in _started_slots(task, instrument_id):
         planned_end = slot.plan_end
         boundary = _plan_boundary(slot, interrupted_at)
-        slot.actual_end = interrupted_at
+        close_slot_execution(slot, interrupted_at)
         slot.plan_end = boundary
         slot.status = "completed"
         if boundary < planned_end:

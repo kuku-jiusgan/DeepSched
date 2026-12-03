@@ -83,6 +83,25 @@ class ApprovalGateServiceTest(unittest.TestCase):
         self.assertEqual(self.project_member.id, gate.assignee_id)
         self.assertEqual(self.project_member.display_name, gate.assignee_name)
 
+    def test_create_gate_without_predecessor_keeps_downstream_waiting(self):
+        gate = create_approval_gate(
+            self.db, 1, ApprovalGateCreate(unlock_task_ids=[2]), self.manager,
+        )
+
+        self.assertEqual([], gate.predecessor_tasks)
+        self.assertEqual([], gate.incomplete_predecessor_names)
+        self.assertEqual([2], [task.id for task in gate.unlock_tasks])
+        self.assertEqual("waiting_external", self.db.get(Task, 2).status)
+        self.assertEqual(0, self.db.query(TimeSlot).count())
+
+    def test_create_gate_rejects_unknown_predecessor(self):
+        with self.assertRaisesRegex(ApprovalGateInvalidError, "不属于当前项目"):
+            create_approval_gate(
+                self.db, 1,
+                ApprovalGateCreate(predecessor_task_id=999, unlock_task_ids=[2]),
+                self.manager,
+            )
+
     def test_gate_output_shows_predecessor_top_level_task_name(self):
         top_level_task = Task(
             id=4,
@@ -343,6 +362,7 @@ class ApprovalGateServiceTest(unittest.TestCase):
         predecessor = result.items[0].predecessor_tasks[0]
         self.assertEqual("completed", predecessor.status)
         self.assertEqual(completed_at, predecessor.completed_at)
+        self.assertEqual([], result.items[0].incomplete_predecessor_names)
 
     @patch("app.services.project_plan_apply_service.apply_project_plan")
     def test_approve_rejects_incomplete_predecessor(self, apply_project_plan):
@@ -353,6 +373,7 @@ class ApprovalGateServiceTest(unittest.TestCase):
             self.manager,
         )
 
+        self.assertEqual(["方案编写"], gate.incomplete_predecessor_names)
         with self.assertRaisesRegex(ApprovalGateInvalidError, "方案编写.*尚未完成"):
             approve_approval_gate(self.db, gate.id, None, self.manager)
 
@@ -372,7 +393,7 @@ class ApprovalGateServiceTest(unittest.TestCase):
         self.assertEqual(1, result.pending_count)
         self.assertEqual(0, result.approved_count)
 
-    def test_workspace_cards_include_project_members_but_project_admin_read_only(self):
+    def test_workspace_cards_only_include_gates_assigned_to_current_user(self):
         gate_out = create_approval_gate(
             self.db,
             1,
@@ -389,15 +410,12 @@ class ApprovalGateServiceTest(unittest.TestCase):
         project_admin_result = list_approval_gates(self.db, self.project_admin, workspace_only=True)
         system_admin_result = list_approval_gates(self.db, self.system_admin, workspace_only=True)
 
-        self.assertEqual(1, manager_result.total)
-        self.assertTrue(manager_result.items[0].can_operate)
+        self.assertEqual(0, manager_result.total)
         self.assertEqual(1, assignee_result.total)
         self.assertTrue(assignee_result.items[0].can_operate)
         self.assertEqual(self.viewer.id, assignee_result.items[0].assignee_id)
-        self.assertEqual(1, member_result.total)
-        self.assertTrue(member_result.items[0].can_operate)
-        self.assertEqual(1, project_admin_result.total)
-        self.assertFalse(project_admin_result.items[0].can_operate)
+        self.assertEqual(0, member_result.total)
+        self.assertEqual(0, project_admin_result.total)
         self.assertEqual(1, system_admin_result.total)
 
     @patch("app.services.project_plan_apply_service.apply_project_plan")

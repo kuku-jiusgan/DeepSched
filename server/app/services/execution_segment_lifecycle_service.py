@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from app.domain.errors import DomainConflictError
+from app.domain.execution_time import execution_window
 from app.models import Task, TaskExecutionSegment
 
 
@@ -32,14 +33,25 @@ def close_open_execution_segment(
     if not open_segments:
         return None
     segment = open_segments[0]
-    if ended_at < segment.started_at:
+    try:
+        started_at, ended_at = execution_window(segment.started_at, ended_at)
+    except ValueError as exc:
         raise ExecutionSegmentStateError(
             f"任务【{task.name}】的执行结束时间早于开始时间"
-        )
+        ) from exc
+    segment.started_at = started_at
     segment.ended_at = ended_at
     segment.end_reason = end_reason
     segment.pause_reason = pause_reason
     return segment
+
+
+def close_slot_execution(slot, ended_at: datetime) -> None:
+    if slot.actual_start is None:
+        raise ExecutionSegmentStateError("时间槽尚未实际开始，不能写入实际结束时间")
+    if slot.actual_end is not None:
+        raise ExecutionSegmentStateError("时间槽已经结束，不能重复写入实际结束时间")
+    slot.actual_start, slot.actual_end = execution_window(slot.actual_start, ended_at)
 
 
 def _open_segments(task: Task) -> list[TaskExecutionSegment]:

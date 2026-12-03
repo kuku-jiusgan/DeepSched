@@ -176,6 +176,32 @@ class EarlyCompletionReplanServiceTest(unittest.TestCase):
             )
         )
 
+    def test_future_paused_slot_is_a_forward_shift_candidate(self):
+        task = self._task("暂停后续任务", 1, requires_instrument=True)
+        task.status = "paused"
+        slot = TimeSlot(
+            task=task,
+            instrument_id=self.instrument.id,
+            plan_start=datetime(2026, 8, 26, 10, 0),
+            plan_end=datetime(2026, 8, 26, 11, 0),
+            status="paused",
+        )
+        self.db.add(slot)
+        self.db.commit()
+        released_at = datetime(2026, 8, 26, 8, 30)
+
+        assignee_ids = affected_assignee_ids(
+            self.db, self.instrument.id, None, released_at,
+        )
+        candidates = load_forward_shift_candidates(
+            self.db, self.instrument.id, released_at, assignee_ids,
+        )
+
+        self.assertEqual([task.id], [candidate.id for candidate in candidates])
+        self.assertTrue(
+            is_movable_task(self.db, task, self.instrument.id, released_at, assignee_ids)
+        )
+
     def _task(self, name, project_number, requires_instrument):
         project = self.first_project if project_number == 1 else self.next_project
         task = Task(

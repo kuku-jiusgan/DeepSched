@@ -86,13 +86,13 @@ def create_approval_gate(db, project_id: int, data: ApprovalGateCreate, user: Us
     task_by_id = {task.id: task for task in tasks}
     predecessor = task_by_id.get(data.predecessor_task_id)
     unlock_tasks = [task_by_id.get(task_id) for task_id in sorted(set(data.unlock_task_ids))]
-    if not predecessor or any(task is None for task in unlock_tasks):
+    if (data.predecessor_task_id is not None and predecessor is None) or any(task is None for task in unlock_tasks):
         raise ApprovalGateInvalidError("前置任务或解锁任务不属于当前项目")
-    if predecessor.is_external_gate or any(task.is_external_gate for task in unlock_tasks):
+    if (predecessor is not None and predecessor.is_external_gate) or any(task.is_external_gate for task in unlock_tasks):
         raise ApprovalGateInvalidError("方案签批只能连接普通项目任务")
-    if predecessor.id in downstream_ids(db, {task.id for task in unlock_tasks if task}):
-        raise ApprovalGateInvalidError("方案签批会形成循环依赖")
     affected_ids = downstream_ids(db, {task.id for task in unlock_tasks if task})
+    if predecessor is not None and predecessor.id in affected_ids:
+        raise ApprovalGateInvalidError("方案签批会形成循环依赖")
     affected_tasks = [task_by_id[task_id] for task_id in affected_ids if task_id in task_by_id]
     protected = [task for task in affected_tasks if task.schedule_lock_status != "none"]
     if protected:
@@ -115,7 +115,8 @@ def create_approval_gate(db, project_id: int, data: ApprovalGateCreate, user: Us
     )
     db.add(gate)
     db.flush()
-    db.add(TaskDependency(task_id=gate.id, predecessor_id=predecessor.id))
+    if predecessor is not None:
+        db.add(TaskDependency(task_id=gate.id, predecessor_id=predecessor.id))
     for task in unlock_tasks:
         db.add(TaskDependency(task_id=task.id, predecessor_id=gate.id))
     clear_descendant_slots(db, affected_ids)
@@ -123,7 +124,7 @@ def create_approval_gate(db, project_id: int, data: ApprovalGateCreate, user: Us
         task.status = "waiting_external"
         task.schedule_dirty = False
     record_gate_audit(db, user, "approval_gate_created", gate, {
-        "predecessor_task_id": predecessor.id,
+        "predecessor_task_id": data.predecessor_task_id,
         "unlock_task_ids": [task.id for task in unlock_tasks],
     })
     notify_gate(db, gate, "approval_pending", "方案待提交客户", f"项目【{project.code}】已增加方案签批，请在方案完成后提交客户。")

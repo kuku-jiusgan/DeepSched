@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -6,7 +7,7 @@ from sqlalchemy.orm import sessionmaker
 from app.core.database import Base
 from app.models import AuditLog, Project, Task
 from app.schemas.schemas import TaskUpdate
-from app.services.project_plan_change_service import update_task_plan
+from app.services.project_plan_change_service import PlanChangeInvalidError, update_task_plan
 from app.services.project_task_rollup_service import recalculate_project_parent_hours
 
 
@@ -86,6 +87,59 @@ class ProjectTaskRollupServiceTest(unittest.TestCase):
         self.assertEqual("ROLLUP-001 · 方法开发", audit.detail["target_display"])
         self.assertIn("预计工时 8.0 → 12.0", audit.detail["summary"])
         self.assertEqual("预计工时", audit.detail["changes"][0]["field"])
+
+    def test_completed_task_allows_plan_hours_at_or_above_actual_hours(self):
+        task = Task(
+            project_id=self.project.id,
+            name="已完成任务",
+            task_type="test",
+            est_duration_hours=8,
+            status="completed",
+        )
+        self.db.add(task)
+        self.db.commit()
+
+        with patch("app.services.project_plan_change_service.task_actual_hours_map", return_value={task.id: 8.5}):
+            updated = update_task_plan(
+                self.db,
+                task.id,
+                TaskUpdate(
+                    est_duration_hours=9,
+                    task_type=task.task_type,
+                    switchover_hours=task.switchover_hours,
+                ),
+            )
+
+        self.assertEqual(9, updated.est_duration_hours)
+
+    def test_completed_task_rejects_plan_hours_below_actual_hours(self):
+        task = Task(
+            project_id=self.project.id,
+            name="已完成任务",
+            task_type="test",
+            est_duration_hours=8,
+            status="completed",
+        )
+        self.db.add(task)
+        self.db.commit()
+
+        with patch("app.services.project_plan_change_service.task_actual_hours_map", return_value={task.id: 8.5}):
+            with self.assertRaisesRegex(PlanChangeInvalidError, "不能小于实际工时"):
+                update_task_plan(self.db, task.id, TaskUpdate(est_duration_hours=8))
+
+    def test_completed_task_keeps_other_schedule_fields_locked(self):
+        task = Task(
+            project_id=self.project.id,
+            name="已完成任务",
+            task_type="test",
+            est_duration_hours=8,
+            status="completed",
+        )
+        self.db.add(task)
+        self.db.commit()
+
+        with self.assertRaisesRegex(PlanChangeInvalidError, "已完成"):
+            update_task_plan(self.db, task.id, TaskUpdate(switchover_hours=1))
 
 
 if __name__ == "__main__":

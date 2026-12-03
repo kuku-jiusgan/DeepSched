@@ -239,14 +239,18 @@ def toggle_rule(db: Any, rule_id: int) -> ScheduleRule:
     return rule
 
 
-def get_solver_constraints(db: Any) -> dict[str, ScheduleRule]:
-    sync_rules(db, commit=False)
-    return {
+def get_solver_constraints(db: Any, *, read_only: bool = False) -> dict[str, ScheduleRule]:
+    if not read_only:
+        sync_rules(db, commit=False)
+    rules = {
         rule.code: rule
         for rule in db.query(ScheduleRule).filter(
             ScheduleRule.category == "constraint"
         ).all()
     }
+    if read_only and SUPPORTED_CONSTRAINT_CODES - rules.keys():
+        raise ValueError("排程规则不完整，请先配置排程规则")
+    return rules
 
 
 def solver_constraints_from_snapshot(

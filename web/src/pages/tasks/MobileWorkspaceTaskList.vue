@@ -18,7 +18,7 @@
             :disabled="isBusy"
             @click="emit('start', task)"
           >
-            <PlayCircleOutlined /> {{ workspaceActionStatus(task) === 'paused' ? '恢复任务' : '开始任务' }}
+            <PlayCircleOutlined /> 开始任务
           </a-button>
           <a-button
             v-else-if="canCompleteWorkspaceTask(task)"
@@ -32,7 +32,7 @@
           </a-button>
           <span v-else class="mobile-task-readonly">{{ task.actionable_slot ? '当前无需操作' : '未排程' }}</span>
           <a-dropdown v-if="canPauseWorkspaceTask(task)" trigger="click">
-            <a-button class="mobile-task-more" aria-label="更多任务操作"><MoreOutlined /></a-button>
+            <a-button class="mobile-task-more" aria-label="更多任务操作" :disabled="isBusy"><MoreOutlined /></a-button>
             <template #overlay>
               <a-menu><a-menu-item key="pause" @click="emit('pause', task)"><PauseCircleOutlined /> 暂停任务</a-menu-item></a-menu>
             </template>
@@ -61,7 +61,7 @@ import { computed } from 'vue'
 import { CheckCircleOutlined, MoreOutlined, PauseCircleOutlined, PlayCircleOutlined } from '@ant-design/icons-vue'
 import dayjs from 'dayjs'
 import type { WorkspaceTask } from '@/domains/tasks/workspaceTask'
-import { canCompleteWorkspaceTask, canPauseWorkspaceTask, canStartWorkspaceTask, workspaceActionStatus } from '@/domains/tasks/workspaceTask'
+import { canCompleteWorkspaceTask, canPauseWorkspaceTask, canStartWorkspaceTask } from '@/domains/tasks/workspaceTask'
 import { taskStatusColor, taskStatusLabel } from '@/utils/statusMeta'
 
 interface Props {

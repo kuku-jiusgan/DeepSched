@@ -6,6 +6,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.models import AuditLog, Task, TimeSlot
+from app.domain.execution_time import execution_minute, execution_window
 from app.services.instrument_status_service import refresh_instrument_status
 from app.services.instrument_bridge_sync_service import rebuild_instrument_bridge_reservations
 from app.services.schedule_advance_notification_service import notify_advanced_task_assignees
@@ -18,9 +19,10 @@ from app.services.schedule_queue_replan_support import (
 from app.services.project_status_service import calculate_project_status
 from app.services.task_delay_status_service import mark_task_delayed
 from app.services.schedule_delay_propagation_service import propagate_actual_delay
+from app.services.schedule_run_lock_service import ScheduleBusyError
 from app.services.schedule_delay_service import ScheduleDelayInvalidError
 from app.services.task_progress_service import planned_task_minutes
-from app.services.execution_segment_lifecycle_service import close_open_execution_segment
+from app.services.execution_segment_lifecycle_service import close_open_execution_segment, close_slot_execution
 
 def complete_task_and_shift(
     db: Session,
@@ -29,7 +31,7 @@ def complete_task_and_shift(
     completed_slot_id: int | None = None,
     release_instrument: bool = True,
 ) -> dict:
-    end_time = actual_end_time or datetime.now()
+    end_time = execution_minute(actual_end_time or datetime.now())
     task = db.query(Task).filter(Task.id == task_id).first()
     if not task:
         return {"status": "error", "message": "未找到指定任务"}
@@ -47,6 +49,9 @@ def complete_task_and_shift(
     if not any(slot.actual_start is not None for slot in task_slots):
         return {"status": "error", "message": "任务尚未开始，不能直接完成"}
 
+    for slot in task_slots:
+        if slot.actual_start is not None and slot.actual_end is None:
+            execution_window(slot.actual_start, end_time)
     planned_end = max(slot.plan_end for slot in task_slots)
     task.status = "completed"
     _close_running_execution_segment(db, task.id, end_time)
@@ -87,10 +92,22 @@ def complete_task_and_shift(
             "message": "任务已完成，未申报延期，后续排程保持不变",
             "moved_tasks": 0,
         }
+    elif delay_result.get("replan_failed"):
+        # The delay replan already tried this downstream closure. Running a
+        # second queue replan here can race the recommendation job created by
+        # the first failure and roll back the completion itself.
+        result = {
+            "status": "ok",
+            "message": "任务已完成，延期后的后续排程未调整",
+            "moved_tasks": 0,
+        }
     else:
-        result = _forward_shift_instrument_queue(
-            db, completed_slot.instrument_id, end_time, task.assignee_id, task.project_id,
-        )
+        try:
+            result = _forward_shift_instrument_queue(
+                db, completed_slot.instrument_id, end_time, task.assignee_id, task.project_id,
+            )
+        except ScheduleBusyError as exc:
+            result = {"status": "busy", "message": str(exc), "moved_tasks": 0}
     replan_warning = None
     if result.get("status") != "ok":
         replan_warning = result.get("message") or "后续任务未能自动前移，已保留原排程"
@@ -162,11 +179,19 @@ def _propagate_delay_safely(
     try:
         with db.begin_nested():
             return propagate_actual_delay(db, task, planned_end, actual_end)
+    except ScheduleBusyError as exc:
+        return {
+            "shifted_slots": 0,
+            "affected_tasks": 0,
+            "warning": f"任务已延期完成，但后续任务未自动顺延：{exc}",
+            "replan_failed": True,
+        }
     except ScheduleDelayInvalidError as exc:
         return {
             "shifted_slots": 0,
             "affected_tasks": 0,
             "warning": f"任务已延期完成，但后续任务无法自动顺延：{exc}",
+            "replan_failed": True,
         }
 
 
@@ -213,8 +238,9 @@ def _mark_task_slots_completed(
             slot.superseded_reason = "任务完成时该时段未实际执行"
             continue
         slot.status = "completed"
-        if slot.id == completed_slot.id or slot.actual_end is None:
-            slot.actual_end = end_time
+        # 已结束的执行槽保留原值，包括从暂停状态直接完成时选中的历史槽。
+        if slot.actual_end is None:
+            close_slot_execution(slot, end_time)
 
 
 def _forward_shift_instrument_queue(

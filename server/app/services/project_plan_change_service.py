@@ -18,6 +18,7 @@ from app.services.project_hours_validation_service import (
     validate_project_window_capacity,
 )
 from app.services.project_task_rollup_service import recalculate_project_parent_hours
+from app.services.project_actual_hours_service import task_actual_hours_map
 from app.services.instrument_status_service import refresh_instrument_statuses
 from app.services.deletion_guard_service import deletion_block_reason, task_tree_state
 from app.services.task_purge_service import purge_task_trees
@@ -247,8 +248,15 @@ def update_task_plan(
         raise PlanChangeInvalidError(str(exc))
     schedule_changed = _has_schedule_changes(task, changes, predecessor_ids)
     is_structure_change = "parent_id" in changes and task.parent_id != changes["parent_id"]
+    completed_hours_only = _is_completed_hours_only_change(task, changes, predecessor_ids)
 
-    if schedule_changed:
+    if completed_hours_only:
+        actual_hours = task_actual_hours_map(db, [task.id]).get(task.id, 0.0)
+        if float(changes["est_duration_hours"] or 0) < actual_hours:
+            raise PlanChangeInvalidError(
+                f"已完成任务的计划工时不能小于实际工时（{actual_hours:.2f} 小时）"
+            )
+    elif schedule_changed:
         _ensure_schedule_fields_editable(db, task, is_structure_change)
 
     for field_name, value in changes.items():
@@ -265,7 +273,7 @@ def update_task_plan(
         db.rollback()
         raise PlanChangeInvalidError(str(exc))
 
-    if schedule_changed:
+    if schedule_changed and not completed_hours_only:
         if is_structure_change:
             _mark_project_movable_tasks_dirty(db, task.project_id)
         else:
@@ -285,6 +293,26 @@ def update_task_plan(
     db.commit()
     db.refresh(task)
     return task
+
+
+def _is_completed_hours_only_change(task: Task, changes: dict, predecessor_ids: list[int] | None) -> bool:
+    if task.schedule_lock_status != "completed" or "est_duration_hours" not in changes:
+        return False
+    schedule_change_fields = {
+        field_name
+        for field_name in set(changes) & SCHEDULE_FIELDS - {"predecessor_ids"}
+        if _schedule_field_changed(task, field_name, changes[field_name])
+    }
+    if predecessor_ids is not None and _normalized_ids(task.predecessor_ids) != _normalized_ids(predecessor_ids):
+        schedule_change_fields.add("predecessor_ids")
+    return not (schedule_change_fields - {"est_duration_hours"})
+
+
+def _schedule_field_changed(task: Task, field_name: str, new_value) -> bool:
+    old_value = getattr(task, field_name)
+    if field_name == "instrument_ids":
+        return _normalized_ids(old_value) != _normalized_ids(new_value)
+    return old_value != new_value
 
 
 def _has_schedule_changes(task: Task, changes: dict, predecessor_ids: list[int] | None) -> bool:
@@ -367,13 +395,19 @@ def _ensure_project_window_keeps_protected_slots(
 
 def _mark_task_and_downstream_dirty(db, task: Task) -> None:
     for affected_task in _downstream_tasks(db, task):
-        if affected_task.schedule_lock_status == "none":
+        if (
+            affected_task.schedule_lock_status == "none"
+            and affected_task.status != "waiting_external"
+        ):
             affected_task.schedule_dirty = True
 
 
 def _mark_project_movable_tasks_dirty(db, project_id: int) -> None:
     for task in _project_tasks(db, project_id):
-        if task.schedule_lock_status == "none":
+        if (
+            task.schedule_lock_status == "none"
+            and task.status != "waiting_external"
+        ):
             task.schedule_dirty = True
 
 

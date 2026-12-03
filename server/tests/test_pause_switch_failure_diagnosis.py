@@ -95,8 +95,13 @@ class PauseSwitchFailureDiagnosisTest(unittest.TestCase):
             )
         return raised.exception
 
+    def _diagnose(self) -> dict:
+        return diagnose_pause_switch_failure(
+            self.db, self.source_slot, self.target_slot, datetime.now(),
+        )
+
     def test_failure_names_the_project_and_the_days_to_extend(self):
-        failure = self._switch().detail["pause_switch_failure"]
+        failure = self._diagnose()["pause_switch_failure"]
 
         self.assertEqual("project_deadline_overrun", failure["kind"])
         self.assertEqual(1, len(failure["overruns"]))
@@ -109,7 +114,7 @@ class PauseSwitchFailureDiagnosisTest(unittest.TestCase):
 
     def test_reason_and_plan_use_the_same_number_of_days(self):
         """原因说延期几天，方案就是把结题日期延这几天，两个数必须是同一个。"""
-        overrun = self._switch().detail["pause_switch_failure"]["overruns"][0]
+        overrun = self._diagnose()["pause_switch_failure"]["overruns"][0]
 
         deadline = datetime.strptime(overrun["deadline"], "%Y-%m-%d").date()
         suggested = datetime.strptime(overrun["suggested_deadline"], "%Y-%m-%d").date()
@@ -117,7 +122,7 @@ class PauseSwitchFailureDiagnosisTest(unittest.TestCase):
 
     def test_suggested_deadline_falls_on_a_working_day(self):
         """结题日期落在周末或法定假日上腾不出任何工时，等于没给建议。"""
-        overrun = self._switch().detail["pause_switch_failure"]["overruns"][0]
+        overrun = self._diagnose()["pause_switch_failure"]["overruns"][0]
 
         suggested = datetime.strptime(overrun["suggested_deadline"], "%Y-%m-%d")
         include_weekends, include_holidays = working_day_flags(self.db)
@@ -149,7 +154,7 @@ class PauseSwitchFailureDiagnosisTest(unittest.TestCase):
         return {"slots": slots, "tasks": tasks}
 
     def test_only_a_proved_infeasible_becomes_a_constraint_conflict(self):
-        """只有求解器证明了 INFEASIBLE，才敢说"改日期解决不了"。
+        """INFEASIBLE 只证明当前窗口不可行，UNKNOWN 不能判定为约束冲突。
 
         放开结题日期会抽掉一大批上界，搜索空间随之变大，求解器很容易在时限内
         证不出结论而返回 UNKNOWN。把 UNKNOWN 当成"排不下"，给出的就是一句与
@@ -173,14 +178,22 @@ class PauseSwitchFailureDiagnosisTest(unittest.TestCase):
 
                 self.assertEqual(expected, failure["kind"])
                 self.assertEqual("未找到可行排程", failure["solver_message"])
+                self.assertTrue(failure["reason"])
+                self.assertTrue(failure["planning_end_at"])
+                self.assertNotIn("改日期解决不了", failure["reason"])
+                if solver_status == "INFEASIBLE":
+                    self.assertIn("当前计算窗口", failure["reason"])
 
     def test_no_project_plan_recommendation_job_is_queued(self):
         """后台方案作业拿「保存并开始排程」入口去验证，验的不是这次切换。"""
         with patch(
             "app.services.scheduler_failure_response.create_deadline_recommendation_job",
         ) as job:
-            self._switch()
+            result = pause_and_switch_task(
+                self.db, self.source_slot.id, "切换任务", self.operator, self.target_slot.id,
+            )
 
+        self.assertEqual("ok", result["status"])
         job.assert_not_called()
 
 

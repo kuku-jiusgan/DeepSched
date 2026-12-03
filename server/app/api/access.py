@@ -32,6 +32,14 @@ def require_configured_operation(
 
 
 def _operation_permission(method: str, path: str) -> tuple[str, str] | None:
+    if method == "POST" and path == "/api/v1/calendar/sync-holidays":
+        return "/system/calendar", "sync"
+    if path.startswith("/api/v1/weekend-runs"):
+        action = "create" if method == "POST" else "edit" if method == "PUT" else "delete"
+        return "/tasks/weekend-runs", action
+    if method == "POST" and path == "/api/v1/approval-gates/pending-forecast/refresh":
+        # 只重试已有的只读预测，不执行方案提交、签批或正式排程。
+        return None
     if path.startswith("/api/v1/role-permissions"):
         return "/system/roles", "save"
     if path.startswith("/api/v1/detection-tasks"):

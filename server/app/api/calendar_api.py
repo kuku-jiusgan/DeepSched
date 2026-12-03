@@ -1,11 +1,14 @@
 from datetime import date
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.api.access import require_management_user
 from app.core.database import get_db
+from app.models import User
+from app.schemas.calendar_schemas import CalendarSyncOut
+from app.services.calendar_service import CalendarInvalidError, sync_upcoming_calendar_holidays
 from app.services.calendar_service import list_calendar as list_persisted_calendar
 
 
@@ -39,4 +42,15 @@ def check_workday(dt: str, db: Session = Depends(get_db)):
     day = list_persisted_calendar(db, date.fromisoformat(dt).year)
     result = next(item for item in day if item.date == date.fromisoformat(dt))
     return CalendarDayOut.model_validate(result)
+
+
+@router.post("/sync-holidays", response_model=CalendarSyncOut)
+def sync_holidays(response: Response, db: Session = Depends(get_db), user: User = Depends(require_management_user)):
+    try:
+        result = sync_upcoming_calendar_holidays(db, user.display_name)
+    except CalendarInvalidError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not any(item["status"] == "success" for item in result["results"]):
+        response.status_code = 400
+    return result
 

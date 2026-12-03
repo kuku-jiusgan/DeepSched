@@ -209,7 +209,7 @@ def _effective_predecessor_ids(
             children_by_parent,
         )
     }
-    return bridged_ids or {predecessor.id}
+    return bridged_ids
 
 
 def _leaf_task_ids(

@@ -21,6 +21,7 @@ from app.services.schedule_completion_service import (
     _select_completed_slot,
     complete_task_and_shift,
 )
+from app.services.schedule_run_lock_service import ScheduleBusyError
 
 
 class ScheduleCompletionTest(unittest.TestCase):
@@ -156,6 +157,64 @@ class ScheduleCompletionTest(unittest.TestCase):
         self.assertEqual("ok", result["status"])
         self.assertEqual("completed", task.status)
         self.assertIn("原暂停任务【source】仍处于暂停", result["message"])
+
+    def test_schedule_lock_busy_does_not_roll_back_task_completion(self):
+        task = Task(project_id=1, name="current", task_type="test", status="running")
+        self.db.add(task)
+        self.db.flush()
+        slot = TimeSlot(
+            task_id=task.id, instrument_id=1,
+            plan_start=datetime(2026, 7, 20, 8, 30),
+            plan_end=datetime(2026, 7, 20, 12, 30),
+            actual_start=datetime(2026, 7, 20, 8, 30), status="running",
+        )
+        self.db.add(slot)
+        self.db.commit()
+
+        with patch(
+            "app.services.schedule_completion_service._forward_shift_instrument_queue",
+            side_effect=ScheduleBusyError("排程调整方案计算正在进行中"),
+        ) as replan_queue:
+            result = complete_task_and_shift(
+                self.db, task.id, actual_end_time=datetime(2026, 7, 20, 10, 0),
+            )
+
+        self.assertEqual("ok", result["status"])
+        self.assertEqual("completed", task.status)
+        self.assertEqual(datetime(2026, 7, 20, 10, 0), slot.actual_end)
+        self.assertIn("后续任务未自动前移", result["message"])
+        self.assertIn("排程调整方案计算正在进行中", result["message"])
+        replan_queue.assert_called_once()
+
+    def test_delay_replan_lock_busy_skips_the_second_replan(self):
+        task = Task(project_id=1, name="late", task_type="test", status="running")
+        self.db.add(task)
+        self.db.flush()
+        slot = TimeSlot(
+            task_id=task.id, instrument_id=1,
+            plan_start=datetime(2026, 7, 20, 8, 30),
+            plan_end=datetime(2026, 7, 20, 9, 0),
+            actual_start=datetime(2026, 7, 20, 8, 30), status="running",
+        )
+        self.db.add(slot)
+        self.db.commit()
+
+        with patch(
+            "app.services.schedule_completion_service.propagate_actual_delay",
+            side_effect=ScheduleBusyError("排程调整方案计算正在进行中"),
+        ), patch(
+            "app.services.schedule_completion_service._forward_shift_instrument_queue",
+        ) as replan_queue:
+            result = complete_task_and_shift(
+                self.db, task.id, actual_end_time=datetime(2026, 7, 20, 10, 0),
+            )
+
+        self.assertEqual("ok", result["status"])
+        self.assertEqual("completed", task.status)
+        self.assertEqual(datetime(2026, 7, 20, 10, 0), slot.actual_end)
+        self.assertIn("后续任务未自动顺延", result["message"])
+        self.assertIn("延期后的后续排程未调整", result["message"])
+        replan_queue.assert_not_called()
 
     def test_early_completion_uses_resource_queue_not_project_reschedule(self):
         task = Task(
@@ -496,7 +555,12 @@ class ScheduleCompletionTest(unittest.TestCase):
         ))
         self.db.commit()
 
-        result = self._complete_and_shift(completed.id, datetime(2026, 7, 13, 10, 0))
+        with patch(
+            "app.services.schedule_completion_service._forward_shift_instrument_queue",
+        ) as replan_queue:
+            result = self._complete_and_shift(
+                completed.id, datetime(2026, 7, 13, 10, 0),
+            )
 
         completed_slot = self.db.query(TimeSlot).filter(
             TimeSlot.task_id == completed.id,
@@ -508,6 +572,8 @@ class ScheduleCompletionTest(unittest.TestCase):
         self.assertEqual(datetime(2026, 7, 13, 10, 0), completed_slot.actual_end)
         self.assertEqual(datetime(2026, 7, 13, 9, 0), following_slot.plan_start)
         self.assertIn("无法自动顺延", result["message"])
+        self.assertIn("延期后的后续排程未调整", result["message"])
+        replan_queue.assert_not_called()
 
     def _complete_and_shift(self, task_id: int, completed_at: datetime) -> dict:
         working_options = {

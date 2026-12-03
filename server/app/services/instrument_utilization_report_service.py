@@ -8,6 +8,7 @@ from openpyxl.styles import Font, PatternFill
 
 from app.models import Task, TaskExecutionSegment, TaskNightRun, TimeSlot
 from app.schemas.schemas import InstrumentOperatorUtilization, UtilizationStats
+from app.services.weekend_run_utilization_service import elapsed_weekend_runs
 from app.services.instrument_utilization_service import (
     _effective_work_ranges,
     _intersections,
@@ -64,7 +65,7 @@ def _attach_operator_details(db, rows, window_start, window_end):
         if end <= start:
             return
         person = by_instrument.setdefault(instrument_id, {}).setdefault(
-            (operator_id, operator_name), {"planned": [], "actual": [], "night": []},
+            (operator_id, operator_name), {"planned": [], "actual": [], "night": [], "weekend": []},
         )
         person[kind].append((start, end))
 
@@ -89,6 +90,8 @@ def _attach_operator_details(db, rows, window_start, window_end):
     for night in nights:
         operator_name = getattr(night.operator, "display_name", None) or "未分配"
         add_range(night.instrument_id, night.operator_id, operator_name, "night", night.started_at, night.ended_at)
+    for run, (start, end) in elapsed_weekend_runs(db, window_start, window_end):
+        add_range(run.instrument_id, run.operator_id, run.operator.display_name, "weekend", start, end)
 
     details = {}
     effective_ranges = {
@@ -107,6 +110,7 @@ def _attach_operator_details(db, rows, window_start, window_end):
             actual_ranges = [
                 *_intersections(ranges["actual"], effective_ranges.get(instrument_id, [])),
                 *ranges["night"],
+                *ranges["weekend"],
             ]
             actual = _covered_work_hours(_subtract_ranges(
                 actual_ranges, fault_ranges.get(instrument_id, []),

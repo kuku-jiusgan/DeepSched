@@ -11,7 +11,7 @@ from app.services.scheduler import SchedulerService
 
 
 class SchedulerApprovalGateForecastTest(unittest.TestCase):
-    """签批下游参与真实资源测算，签批前不生成正式槽或改变等待状态。"""
+    """正式排程排除未签批下游，独立产能校验保留这些工时。"""
 
     def setUp(self):
         engine = create_engine("sqlite:///:memory:")
@@ -63,7 +63,7 @@ class SchedulerApprovalGateForecastTest(unittest.TestCase):
         self.db.flush()
         return project, develop, verify
 
-    def _generate(self, project):
+    def _generate(self, project, approval_mode="formal"):
         with patch(
             "app.services.planning_problem.time_horizon",
             return_value=(
@@ -72,20 +72,21 @@ class SchedulerApprovalGateForecastTest(unittest.TestCase):
         ):
             return SchedulerService(self.db).generate(
                 project_ids=[project.id], current_project_id=project.id, commit=False,
+                approval_mode=approval_mode,
             )
 
-    def test_unapproved_downstream_hours_block_an_unreachable_deadline(self):
+    def test_immediate_approval_probe_detects_an_unreachable_deadline(self):
         # 截止日期只放得下方法开发，放不下签批后的方法验证。这段工时若不计入
         # 求解，排程会假装按期完成，等签批通过才暴露延期。
         project, _develop, _verify = self._build_plan(
             self.horizon_start + timedelta(hours=5),
         )
 
-        result = self._generate(project)
+        result = self._generate(project, approval_mode="immediate")
 
         self.assertNotEqual("ok", result["status"])
 
-    def test_downstream_occupies_capacity_without_persisting_slots(self):
+    def test_formal_schedule_leaves_unapproved_tasks_waiting_without_slots(self):
         project, develop, verify = self._build_plan(
             self.horizon_start + timedelta(days=4),
         )
@@ -96,27 +97,27 @@ class SchedulerApprovalGateForecastTest(unittest.TestCase):
         self.assertTrue(
             self.db.query(TimeSlot).filter(TimeSlot.task_id == develop.id).count(),
         )
-        # 签批前不生成后续排程：方法验证参与了求解，但不落地时间槽，状态不变。
+        # 正式求解只安排方法开发，不给尚未签批的方法验证预留位置。
         self.assertEqual(
             0, self.db.query(TimeSlot).filter(TimeSlot.task_id == verify.id).count(),
         )
         self.assertEqual("waiting_external", verify.status)
 
 
-    def test_downstream_dependencies_leave_time_without_persisting_a_slot(self):
-        """后续工作必须来得及完成，但其临时求解位置不是正式资源预留。"""
-        deadline = self.horizon_start + timedelta(days=4)
+    def test_formal_schedule_can_proceed_despite_pending_approval_deadline_risk(self):
+        """未签批分支的交期风险不阻止当前可执行工作。"""
+        deadline = self.horizon_start + timedelta(hours=5)
         project, develop, _verify = self._build_plan(deadline)
 
         result = self._generate(project)
 
         self.assertEqual("ok", result["status"])
         slots = self.db.query(TimeSlot).filter(TimeSlot.task_id == develop.id).all()
-        # 方法开发结束后必须还有时间完成 8 小时验证。
+        # 只剩 5 小时时仍可安排 4 小时开发，后续 8 小时由独立预测评估。
         self.assertTrue(slots)
         self.assertLess(max(slot.plan_end for slot in slots), deadline)
 
-    def test_downstream_tasks_participate_in_the_solver(self):
+    def test_formal_model_excludes_unapproved_downstream_tasks(self):
         project, _develop, verify = self._build_plan(
             self.horizon_start + timedelta(days=4),
         )
@@ -130,7 +131,7 @@ class SchedulerApprovalGateForecastTest(unittest.TestCase):
             self._generate(project)
 
         solved_task_ids = {task.id for task in spy.call_args.kwargs["tasks"]}
-        self.assertIn(verify.id, solved_task_ids)
+        self.assertNotIn(verify.id, solved_task_ids)
 
     def test_immediate_approval_probe_keeps_downstream_tasks_in_solver(self):
         project, _develop, verify = self._build_plan(
@@ -155,7 +156,7 @@ class SchedulerApprovalGateForecastTest(unittest.TestCase):
                 current_project_id=project.id,
                 commit=False,
                 feasibility_only=True,
-                include_pending_approval_tasks=True,
+                approval_mode="immediate",
             )
 
         self.assertEqual("ok", result["status"])

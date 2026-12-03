@@ -13,7 +13,11 @@ def night_run_action(db, task, segments, now: datetime, context=None) -> Workspa
         if not slot.is_night_run and slot.instrument_id
         and slot.lifecycle_status == "active"
         and slot.status in {"running", "scheduled"}
-        and slot.plan_start <= now and slot.plan_end.date() == now.date()
+        and slot.plan_end.date() == now.date()
+        and (slot.plan_start <= now or (
+            slot.status == "running" and slot.actual_start is not None
+            and slot.actual_start <= now and slot.actual_end is None
+        ))
     ]
     if not candidates:
         return WorkspaceNightRunOut(reason="当前没有可登记夜间运行的今日计划时段")

@@ -80,14 +80,13 @@ def unapproved_gate_context(
     db,
     tasks: list[Task],
     *,
-    include_pending_approval_tasks: bool = False,
+    assume_immediate_approval: bool = False,
 ) -> tuple[dict[int, datetime], set[int]]:
     """Return approval lower bounds and descendants excluded from persistence.
 
-    All descendants participate in resource and dependency constraints. Without
-    an expected approval date, an unapproved gate adds no waiting time. The
-    immediate-approval probe also ignores expected dates. Neither mode changes
-    which tasks remain unapproved and must not receive persisted slots.
+    Formal scheduling excludes these descendants. Forecasts retain expected
+    approval dates; immediate-approval probes ignore them. Neither mode grants
+    approval or permits persisted slots for unapproved tasks.
     """
     task_ids = {task.id for task in tasks}
     if not task_ids:
@@ -107,7 +106,7 @@ def unapproved_gate_context(
         for gate in upstream_gates(task_id, predecessors, task_by_id):
             if gate.gate_status == "approved":
                 bound = gate.approved_at
-            elif include_pending_approval_tasks:
+            elif assume_immediate_approval:
                 bound = None
             else:
                 bound = gate.expected_approval_at

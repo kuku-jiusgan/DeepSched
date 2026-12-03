@@ -13,7 +13,17 @@ from app.services.task_progress_service import remaining_task_minutes
 from app.services.schedule_replan_closure_service import collect_replan_task_ids
 
 
-FORWARD_SHIFT_TASK_STATUSES = ["pending", "scheduled", "blocked", "waiting_external"]
+# 这些任务状态表示任务仍有未完成工作，可以在释放资源后重新安排。
+# paused/interrupted 任务的历史执行槽不会被选中；只有 actual_start 为空的未来槽可移动。
+FORWARD_SHIFT_TASK_STATUSES = (
+    "pending",
+    "scheduled",
+    "blocked",
+    "waiting_external",
+    "paused",
+    "interrupted",
+)
+FORWARD_SHIFT_SLOT_STATUSES = ("scheduled", "paused", "blocked", "interrupted")
 
 
 def load_forward_shift_candidates(
@@ -54,7 +64,7 @@ def load_forward_shift_candidates(
         .filter(
             Task.id.in_(closure_ids),
             _candidate_status_filter(extra_task_ids),
-            TimeSlot.status == "scheduled",
+            TimeSlot.status.in_(FORWARD_SHIFT_SLOT_STATUSES),
             TimeSlot.plan_end > released_at,
             TimeSlot.actual_start.is_(None),
             TimeSlot.lifecycle_status == "active",
@@ -123,7 +133,7 @@ def is_movable_task(
     """
     frozen = db.query(TimeSlot.id).filter(
         TimeSlot.task_id == task.id,
-        TimeSlot.status == "scheduled",
+        TimeSlot.status.in_(FORWARD_SHIFT_SLOT_STATUSES),
         TimeSlot.tier == "frozen",
         TimeSlot.lifecycle_status == "active",
     ).first()
@@ -131,7 +141,7 @@ def is_movable_task(
         return False
     slots = db.query(TimeSlot).filter(
         TimeSlot.task_id == task.id,
-        TimeSlot.status == "scheduled",
+        TimeSlot.status.in_(FORWARD_SHIFT_SLOT_STATUSES),
         TimeSlot.plan_end > released_at,
         TimeSlot.actual_start.is_(None),
         TimeSlot.lifecycle_status == "active",

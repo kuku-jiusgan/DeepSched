@@ -87,7 +87,7 @@ def apply_project_plan(
     if not selected_tasks:
         return ProjectPlanApplyResponse(
             status="no_changes",
-            message="当前项目没有需要重新排程的任务",
+            message=_no_changes_message(project_tasks),
             project_id=project_id,
         )
 
@@ -110,6 +110,19 @@ def apply_project_plan(
         solver_time_limit=solver_time_limit,
         planning_end_at=planning_end_at,
     )
+
+
+def _no_changes_message(project_tasks: list[Task]) -> str:
+    parent_ids = {task.parent_id for task in project_tasks if task.parent_id is not None}
+    has_waiting_downstream = any(
+        task.status == "waiting_external"
+        and not task.is_external_gate
+        and task.id not in parent_ids
+        for task in project_tasks
+    )
+    if has_waiting_downstream:
+        return "当前没有可直接排程的任务，未签批下游将在方案签批后自动排程"
+    return "当前项目没有需要重新排程的任务"
 
 
 def confirm_project_plan_insert(
@@ -263,15 +276,18 @@ def _execute_replan(
         scheduler = SchedulerService(db)
 
     try:
-        validate_immediate_approval_feasibility(
-            db,
-            project=project,
-            replan_tasks=replan_tasks,
-            released_slot_ids=released_slot_ids,
-            scheduler=scheduler,
-            solver_time_limit=solver_time_limit,
-            planning_end_at=planning_end_at,
-        )
+        # 立即签批假设只用于交期校验，不能阻止可执行任务的正式排程。
+        if feasibility_only:
+            validate_immediate_approval_feasibility(
+                db,
+                project=project,
+                replan_tasks=replan_tasks,
+                released_slot_ids=released_slot_ids,
+                scheduler=scheduler,
+                solver_time_limit=solver_time_limit,
+                planning_end_at=planning_end_at,
+                resource_scoped_occupancy=approval_context is not None,
+            )
     except Exception:
         if savepoint:
             savepoint.rollback()
@@ -324,6 +340,7 @@ def _execute_replan(
         feasibility_only=feasibility_only,
         solver_time_limit=30.0 if solver_time_limit is None else solver_time_limit,
         planning_end_at=planning_end_at,
+        occupancy_resource_scoped=approval_context is not None,
     )
     if solver_result.get("status") != "ok":
         if savepoint:
@@ -432,6 +449,7 @@ def _load_insert_movable_tasks(
         include_same_priority=not is_detection_priority_insert,
         minimum_start=approval_context.anchor_at if approval_context else None,
         exclude_tasks_with_unfinished_predecessors=is_detection_priority_insert,
+        # 正式重排只为可执行任务让位，未签批分支由独立预测评估。
     )
     approval_movable = load_approval_resource_queue_tasks(
         db,

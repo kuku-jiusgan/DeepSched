@@ -12,6 +12,7 @@ from app.services.project_pending_workload_service import (
 )
 from app.services.schedule_working_time_service import advance_working_hours
 from app.domain.task_status import resolve_task_execution_status
+from app.domain.task_hierarchy import top_level_task_name as _top_level_task_name
 from app.services.task_progress_service import remaining_task_minutes
 from app.services.project_health_scoring import calculate_health_score
 
@@ -379,15 +380,6 @@ def _slot_actual_window(task: Task, slot: TimeSlot | None):
                 max((segment.ended_at for segment in segments if segment.ended_at), default=None),
             )
     return None, None
-
-
-def _top_level_task_name(task: Task) -> str | None:
-    current = task
-    visited = set()
-    while current.parent is not None and current.id not in visited:
-        visited.add(current.id)
-        current = current.parent
-    return current.name if current is not task else None
 
 
 def _arrangement_sort_key(item: dict):

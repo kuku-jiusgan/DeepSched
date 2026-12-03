@@ -12,6 +12,7 @@ from app.api import (
     project_plan_schedules,
     project_plan_templates,
     project_hours_reports,
+    monthly_person_hours_reports,
     instrument_utilization_reports,
     role_permissions,
     projects,
@@ -19,6 +20,7 @@ from app.api import (
     schedules,
     stats,
     task_types,
+    weekend_runs,
 )
 from app.api.users import require_authenticated_user
 from app.api.access import require_configured_operation
@@ -35,6 +37,7 @@ for router in (
     role_permissions.router,
     projects.router,
     project_hours_reports.router,
+    monthly_person_hours_reports.router,
     instrument_utilization_reports.router,
     schedules.router,
     project_plan_schedules.router,
@@ -42,6 +45,7 @@ for router in (
     stats.router,
     notifications.router,
     task_types.router,
+    weekend_runs.router,
     alert_rules.router,
     audit_logs.router,
     calendar_api.router,

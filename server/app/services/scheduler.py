@@ -18,11 +18,11 @@ from app.services.scheduler_instrument_bridging import add_instrument_bridge_int
 from app.services.scheduler_diagnostics import unavailable_instrument_message
 from app.services.planning_problem import (
     build_planning_problem,
-    build_task_views,
     to_bridge_views,
     to_slot_views,
 )
-from app.services.scheduler_data import load_scheduler_data, load_task_children
+from app.services.scheduler_data import load_task_children
+from app.services.scheduler_approval_scope import ApprovalPlanningMode, load_approval_task_scope
 from app.services.scheduler_predecessor_bounds import load_missing_predecessor_ends
 from app.services.scheduler_helpers import (
     build_compatibility,
@@ -31,7 +31,6 @@ from app.services.scheduler_helpers import (
     time_horizon,
     datetime_to_units,
 )
-from app.services.approval_gate_service import unapproved_gate_context
 from app.services.schedule_advance_notification_service import (
     capture_task_schedule_windows,
 )
@@ -122,6 +121,8 @@ class SchedulerService:
         锁里反复调用求解器不受影响。
 
         """
+        if kwargs.get("preview_only"):
+            return self._generate(*args, **kwargs)
         with schedule_run_lock(SCHEDULE_RUN):
             return self._generate(*args, **kwargs)
 
@@ -161,28 +162,36 @@ class SchedulerService:
         released_slot_intervals: dict[int, list[tuple]] | None = None,
         feasibility_only: bool = False,
         project_end_date_overrides: dict[int, datetime] | None = None,
-        include_pending_approval_tasks: bool = False,
+        approval_mode: ApprovalPlanningMode = "formal",
         occupancy_project_ids: set[int] | None = None,
+        occupancy_resource_scoped: bool = False,
+        preview_only: bool = False,
     ) -> dict:
         replan_request = replayable_kwargs(locals())
         if current_project_id is None:
             return {"status": "error", "message": "排程请求缺少当前项目ID"}
-        orm_tasks, _ = load_scheduler_data(
+        approval_scope = load_approval_task_scope(
             self.db,
-            project_ids,
-            task_ids,
-            excluded_task_ids,
-            replaceable_task_ids,
+            approval_mode=approval_mode,
+            project_ids=project_ids,
+            task_ids=task_ids,
+            excluded_task_ids=excluded_task_ids,
+            replaceable_task_ids=replaceable_task_ids,
             occupancy_project_ids={
                 current_project_id, *(project_ids or ()),
                 *(occupancy_project_ids or ()),
             },
+            occupancy_resource_scoped=occupancy_resource_scoped,
         )
-        # 任务改用值对象：不绑会话、属性访问不会偷偷发 SQL、能跨进程传。
-        # 失败诊断那条路仍需要实体（它要从任务反向拿项目全量任务、上溯父链、
-        # 读时间槽），由 build_failure_response 按 id 重新取回。
-        tasks = list(build_task_views(orm_tasks))
-        # 未签批下游参与资源与依赖建模，但持久化时跳过这些任务。
+        tasks = list(approval_scope.tasks)
+        approval_bounds = approval_scope.bounds
+        forecast_task_ids = approval_scope.forecast_task_ids
+        if approval_scope.blocked_task_names:
+            names = "、".join(approval_scope.blocked_task_names)
+            return {
+                "status": "error", "timeslots_created": 0,
+                "message": f"任务【{names}】仍有未签批的前置方案，无法正式排程",
+            }
         if not tasks:
             return {"status": "ok", "message": "没有可排程任务", "timeslots_created": 0}
         # Resource release is a first-class priority: once hard constraints
@@ -207,6 +216,7 @@ class SchedulerService:
             now=now,
             planning_start_at=planning_start_at,
             planning_end_at=planning_end_at,
+            read_only=preview_only,
         )
         constraints = problem
         problem = replace(problem, tasks=tuple(tasks))
@@ -226,16 +236,6 @@ class SchedulerService:
         if preflight_error:
             return preflight_error
 
-        approval_bounds, forecast_task_ids = unapproved_gate_context(
-            self.db,
-            tasks,
-            include_pending_approval_tasks=include_pending_approval_tasks,
-        )
-        if forecast_task_ids:
-            _logger.info(
-                "scheduler_approval_capacity project_id=%s forecast_tasks=%s immediate_approval=%s",
-                current_project_id, len(forecast_task_ids), include_pending_approval_tasks,
-            )
         if earliest_start_bounds:
             for task_id, bound in earliest_start_bounds.items():
                 current = approval_bounds.get(task_id)
@@ -362,6 +362,7 @@ class SchedulerService:
             remaining_duration_minutes=remaining_duration_minutes,
             project_end_date_overrides=project_end_date_overrides,
             now=now,
+            task_dependencies=task_deps,
         )
         if variable_error:
             return variable_error
@@ -491,7 +492,7 @@ class SchedulerService:
 
         solver = cp_model.CpSolver()
         solver.parameters.max_time_in_seconds = solver_time_limit
-        solver.parameters.num_search_workers = 8
+        solver.parameters.num_search_workers = 2 if preview_only else 8
         # 显式钉住随机种子。默认值本来就是 1，写出来是为了把"求解可复现"这件事
         # 变成有人负责的决定，而不是依赖库的默认值。注意这只保证求解器自身的
         # 随机性可复现；num_search_workers > 1 的组合搜索依赖挂钟，目标值并列时
@@ -557,6 +558,9 @@ class SchedulerService:
             # 预留、做重排校验都会被调用方回滚掉，实测占单次探测四成时间。
             return {"status": "ok", "solver_status": solver.StatusName(status)}
 
+        if preview_only:
+            from app.services.scheduler_preview_service import build_preview_result
+            return build_preview_result(locals())
         return persist_schedule_result(
             self.db,
             solver=solver,

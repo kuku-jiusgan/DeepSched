@@ -10,6 +10,7 @@ from app.services.schedule_queue_replan_support import (
     cross_project_setup_minutes,
     is_movable_task,
     load_forward_shift_candidates,
+    FORWARD_SHIFT_SLOT_STATUSES,
 )
 
 
@@ -233,7 +234,7 @@ def _movable_slots(db, task_id: int) -> list[TimeSlot]:
     return db.query(TimeSlot).filter(
         TimeSlot.task_id == task_id,
         TimeSlot.lifecycle_status == "active",
-        TimeSlot.status == "scheduled",
+        TimeSlot.status.in_(FORWARD_SHIFT_SLOT_STATUSES),
         TimeSlot.actual_start.is_(None),
         TimeSlot.actual_end.is_(None),
     ).order_by(TimeSlot.plan_start, TimeSlot.id).all()

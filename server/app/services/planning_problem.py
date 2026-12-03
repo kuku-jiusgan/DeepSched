@@ -153,6 +153,9 @@ class TaskView:
     additional_planned_minutes: int
     latest_due: datetime | None
     is_external_gate: bool
+    plan_order: int = 0
+    top_level_task_id: int | None = None
+    top_level_plan_order: int = 0
     project: ProjectView | None = None
     milestone: MilestoneView | None = None
     capability_requirements: tuple[CapabilityRequirementView, ...] = ()
@@ -235,6 +238,7 @@ def build_planning_problem(
     now: datetime,
     planning_start_at: datetime | None = None,
     planning_end_at: datetime | None = None,
+    read_only: bool = False,
 ) -> PlanningProblem:
     """从数据库装载一次求解所需的世界。
 
@@ -245,11 +249,12 @@ def build_planning_problem(
     horizon_start, horizon_end, total_units = time_horizon(
         planning_start_at, planning_end_at, now,
     )
-    ensure_calendar_range(db, horizon_start.date(), horizon_end.date())
+    if not read_only:
+        ensure_calendar_range(db, horizon_start.date(), horizon_end.date())
     return PlanningProblem(
         calendar_days=load_calendar_days(db, horizon_start, horizon_end),
         instruments=_load_instrument_views(db),
-        epoch=current_epoch(db),
+        epoch=0 if read_only else current_epoch(db),
         now=now,
         horizon_start=horizon_start,
         horizon_end=horizon_end,
@@ -260,7 +265,7 @@ def build_planning_problem(
                 is_enabled=bool(rule.is_enabled),
                 params=dict(rule.params or {}),
             )
-            for code, rule in get_solver_constraints(db).items()
+            for code, rule in get_solver_constraints(db, read_only=read_only).items()
         },
     )
 
@@ -353,6 +358,9 @@ def build_task_views(orm_tasks) -> tuple[TaskView, ...]:
 def _task_view(task) -> TaskView:
     project = getattr(task, "project", None)
     milestone = getattr(task, "milestone", None)
+    top_level_task = task
+    while getattr(top_level_task, "parent", None) is not None:
+        top_level_task = top_level_task.parent
     raw_instrument_ids = getattr(task, "instrument_ids", None)
     return TaskView(
         id=task.id,
@@ -376,6 +384,9 @@ def _task_view(task) -> TaskView:
         additional_planned_minutes=int(getattr(task, "additional_planned_minutes", 0) or 0),
         latest_due=getattr(task, "latest_due", None),
         is_external_gate=bool(getattr(task, "is_external_gate", False)),
+        plan_order=int(getattr(task, "plan_order", 0) or 0),
+        top_level_task_id=top_level_task.id,
+        top_level_plan_order=int(getattr(top_level_task, "plan_order", 0) or 0),
         project=ProjectView(
             id=project.id, code=project.code, name=project.name,
             priority=project.priority,

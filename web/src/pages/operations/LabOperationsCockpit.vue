@@ -30,7 +30,12 @@
 
       <section class="overview-grid">
         <article class="instrument-panel panel-frame">
-          <h2>药物分析研究所主要仪器</h2>
+          <h2 class="instrument-panel-title">
+            <span>药物分析研究所主要仪器</span>
+            <a-tooltip title="本月实际利用率 = 本月累计实际运行小时数 ÷（当前时刻 − 本月 1 日 00:00 的总小时数）× 100%">
+              <QuestionCircleOutlined class="utilization-help" tabindex="0" role="img" aria-label="利用率计算口径" />
+            </a-tooltip>
+          </h2>
           <div v-if="instruments.length" class="instrument-grid">
             <article
               v-for="item in instruments"
@@ -152,7 +157,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import dayjs, { type Dayjs } from 'dayjs'
-import { CalendarOutlined, ClockCircleOutlined, DashboardOutlined, DownOutlined, ExperimentOutlined, ThunderboltOutlined, ToolOutlined, UserOutlined } from '@ant-design/icons-vue'
+import { CalendarOutlined, ClockCircleOutlined, DashboardOutlined, DownOutlined, ExperimentOutlined, QuestionCircleOutlined, ThunderboltOutlined, ToolOutlined, UserOutlined } from '@ant-design/icons-vue'
 import { getDashboard, getInstruments, getLabStatus, getTimeslots, getUtilization, type LabStatusInstrument } from '@/services/api'
 import type { DashboardData, Instrument, TimeSlot, UtilizationStats } from '@/types'
 import { isTaskCompleted, taskStatusLabel } from '@/utils/statusMeta'

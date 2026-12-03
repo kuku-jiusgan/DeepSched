@@ -275,6 +275,7 @@ class ScheduleCustomInsertTest(unittest.TestCase):
             insert_priority=1,
             selected_tasks=[inserted],
             include_same_priority=False,
+            minimum_start=datetime(2026, 9, 8, 8, 30),
         )
 
         self.assertEqual({instrument_task.id, report.id}, {task.id for task in movable})

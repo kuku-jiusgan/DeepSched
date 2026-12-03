@@ -56,7 +56,7 @@ class DeadlineProbeLeavesNoNetChangeTest(unittest.TestCase):
         Base.metadata.create_all(engine)
         db = sessionmaker(bind=engine)()
         try:
-            original = datetime(2026, 9, 30, 23, 59, 59)
+            original = (datetime.now() + timedelta(days=7)).replace(hour=23, minute=59, second=59, microsecond=0)
             db.add(Instrument(code="PROBE-INST", name="探测仪器",
                               availability_status="available", status="idle"))
             project = Project(code="SIM-1", name="模拟项目", priority=3, end_date=original)

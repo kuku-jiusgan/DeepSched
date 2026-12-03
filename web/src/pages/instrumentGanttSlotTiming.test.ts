@@ -31,14 +31,14 @@ function createSlot(overrides: Partial<TimeSlot> = {}): TimeSlot {
 }
 
 describe('displayStartForNonCompletedSlot', () => {
-  it('keeps the planned start for an early-started running slot without an actual end', () => {
+  it('uses the actual start for an early-started running slot without an actual end', () => {
     const slot = createSlot({
       status: 'running',
       execution_status: 'running',
       actual_start: '2026-08-25T13:55:54',
     })
 
-    expect(displayStartForNonCompletedSlot(slot)).toBe('2026-08-28T15:00:00')
+    expect(displayStartForNonCompletedSlot(slot)).toBe('2026-08-25T13:55:54')
   })
 
   it('uses the actual start when the actual execution window is closed', () => {
@@ -49,5 +49,9 @@ describe('displayStartForNonCompletedSlot', () => {
     })
 
     expect(displayStartForNonCompletedSlot(slot)).toBe('2026-08-25T13:55:54')
+  })
+
+  it('keeps the planned start for an unstarted continuation', () => {
+    expect(displayStartForNonCompletedSlot(createSlot())).toBe('2026-08-28T15:00:00')
   })
 })

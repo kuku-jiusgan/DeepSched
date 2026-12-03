@@ -65,6 +65,7 @@ class ScheduleDelayTest(unittest.TestCase):
         self.db.add(task)
         self.db.flush()
         current_slot = TimeSlot(
+            actual_start=datetime(2026, 7, 13, 8, 30),
             task_id=task.id, instrument_id=1,
             plan_start=datetime(2026, 7, 13, 8, 30),
             plan_end=datetime(2026, 7, 13, 20, 0), status="scheduled",
@@ -98,6 +99,7 @@ class ScheduleDelayTest(unittest.TestCase):
         self.db.add(task)
         self.db.flush()
         slot = TimeSlot(
+            actual_start=datetime(2026, 7, 13, 8, 30),
             task_id=task.id,
             instrument_id=1,
             plan_start=datetime(2026, 7, 13, 8, 30),
@@ -151,6 +153,7 @@ class ScheduleDelayTest(unittest.TestCase):
         self.db.add_all([delayed_task, following_task])
         self.db.flush()
         delayed_slot = TimeSlot(
+            actual_start=datetime(2026, 7, 13, 8, 30),
             task_id=delayed_task.id, instrument_id=1,
             plan_start=datetime(2026, 7, 13, 8, 30),
             plan_end=datetime(2026, 7, 13, 18, 30), status="scheduled",
@@ -179,6 +182,7 @@ class ScheduleDelayTest(unittest.TestCase):
         self.db.add_all([delayed_task, following_task])
         self.db.flush()
         delayed_slot = TimeSlot(
+            actual_start=datetime(2026, 7, 13, 8, 30),
             task_id=delayed_task.id, instrument_id=1,
             plan_start=datetime(2026, 7, 13, 8, 30),
             plan_end=datetime(2026, 7, 13, 9, 0), status="scheduled",
@@ -226,6 +230,7 @@ class ScheduleDelayTest(unittest.TestCase):
         self.db.add_all([assignee, delayed_task, following_task])
         self.db.flush()
         delayed_slot = TimeSlot(
+            actual_start=datetime(2026, 7, 13, 8, 30),
             task_id=delayed_task.id,
             plan_start=datetime(2026, 7, 13, 8, 30),
             plan_end=datetime(2026, 7, 13, 9, 0), status="scheduled",
@@ -257,6 +262,7 @@ class ScheduleDelayTest(unittest.TestCase):
         self.db.add_all([delayed_task, parallel_task])
         self.db.flush()
         delayed_slot = TimeSlot(
+            actual_start=datetime(2026, 7, 13, 8, 30),
             task_id=delayed_task.id, instrument_id=1,
             plan_start=datetime(2026, 7, 13, 8, 30),
             plan_end=datetime(2026, 7, 13, 18, 30), status="scheduled",
@@ -290,6 +296,7 @@ class ScheduleDelayTest(unittest.TestCase):
         self.db.add_all([project, task])
         self.db.flush()
         slot = TimeSlot(
+            actual_start=datetime(2026, 7, 13, 8, 30),
             task_id=task.id,
             instrument_id=1,
             plan_start=datetime(2026, 7, 14, 18, 0),
@@ -342,6 +349,7 @@ class ScheduleDelayTest(unittest.TestCase):
         ])
         self.db.flush()
         delayed_slot = TimeSlot(
+            actual_start=datetime(2026, 7, 13, 8, 30),
             task_id=delayed_task.id,
             instrument_id=1,
             plan_start=datetime(2026, 7, 14, 18, 0),

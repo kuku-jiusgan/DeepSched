@@ -21,6 +21,7 @@ from app.services.scheduler_helpers import (
     task_duration_units,
 )
 from app.services.scheduler_split_tasks import add_split_task_variables
+from app.services.scheduler_plan_order import add_same_project_plan_order_constraints
 from app.services.scheduler_task_duration import remaining_duration_units
 
 
@@ -55,6 +56,7 @@ def build_task_variables(
     remaining_duration_minutes,
     project_end_date_overrides=None,
     now=None,
+    task_dependencies=(),
 ) -> tuple[TaskVariables, dict | None]:
     """建好全部任务变量；某个任务放不下时返回错误响应。"""
     variables = TaskVariables()
@@ -220,4 +222,12 @@ def build_task_variables(
 
         # Exactly one instrument assigned
         model.AddExactlyOne(alt_presences)
+    add_same_project_plan_order_constraints(
+        model,
+        tasks=tasks,
+        task_starts=variables.task_starts,
+        task_ends=variables.task_ends,
+        presences=variables.presences,
+        task_dependencies=task_dependencies,
+    )
     return variables, None

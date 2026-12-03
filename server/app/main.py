@@ -1,7 +1,8 @@
 from fastapi import Depends, FastAPI, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from app.core.database import SessionLocal
+from app.core.database import SessionLocal, engine
+from app.repositories.weekend_run_repository import initialize_weekend_run_store
 from app.core.config import get_settings
 from app.services.wecom_delivery_service import (
     start_wecom_delivery_worker,
@@ -39,6 +40,10 @@ from app.services.schedule_request_worker import (
 from app.api import protected_router, users, wecom_auth
 from app.api.exception_handlers import register_domain_exception_handlers
 from app.services.night_run_worker import start_night_run_worker, stop_night_run_worker
+from app.services.pending_approval_snapshot_worker import (
+    initialize_pending_approval_snapshot_store,
+    start_pending_approval_snapshot_worker, stop_pending_approval_snapshot_worker,
+)
 
 settings = get_settings()
 is_production = settings.ENVIRONMENT.lower() == "production"
@@ -55,6 +60,8 @@ cors_origins = [origin.strip() for origin in settings.CORS_ORIGINS.split(",") if
 
 @app.on_event("startup")
 def start_background_workers():
+    initialize_weekend_run_store(engine)
+    initialize_pending_approval_snapshot_store()
     db = SessionLocal()
     try:
         current_year = __import__('datetime').date.today().year
@@ -71,10 +78,12 @@ def start_background_workers():
     start_solver_log_cleanup_worker()
     start_schedule_request_worker()
     start_night_run_worker()
+    start_pending_approval_snapshot_worker()
 
 
 @app.on_event("shutdown")
 def stop_background_workers():
+    stop_pending_approval_snapshot_worker()
     stop_calendar_sync_worker()
     stop_wecom_delivery_worker()
     stop_deadline_recommendation_worker()

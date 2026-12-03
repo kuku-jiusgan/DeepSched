@@ -20,8 +20,8 @@
           <div><span>前置任务：</span>{{ taskNames(gate.predecessor_tasks) }}</div>
           <div><span>解锁任务：</span>{{ taskNames(gate.unlock_tasks) }}</div>
         </div>
-        <div v-if="!predecessorsCompleted(gate)" class="approval-prerequisite-warning">
-          前置任务【{{ incompletePredecessorNames(gate) }}】尚未完成。可以先填写预计签批时间，确认签批仍需等待前置任务完成。
+        <div v-if="gate.incomplete_predecessor_names.length" class="approval-prerequisite-warning">
+          {{ prerequisiteBlockReason(gate) }}
         </div>
         <div class="today-card-choice">请选择：</div>
         <div class="today-card-actions">
@@ -29,7 +29,7 @@
           <a-button v-if="gate.gate_status !== 'approved'" v-operation="'submit'" size="small" class="workspace-action-button workspace-action-button-secondary" :disabled="isApprovalPending(gate)" @click="openExpectedApproval(gate)">预计签批时间</a-button>
           <a-tooltip v-if="gate.gate_status !== 'approved'" :title="prerequisiteBlockReason(gate)">
             <span v-operation="'approve'" class="disabled-action-wrapper">
-              <a-button size="small" class="workspace-action-button workspace-action-button-success" :disabled="!predecessorsCompleted(gate) || isApprovalPending(gate)" @click="confirmApprove(gate)">确认签批</a-button>
+              <a-button size="small" class="workspace-action-button workspace-action-button-success" :disabled="gate.incomplete_predecessor_names.length > 0 || isApprovalPending(gate)" @click="confirmApprove(gate)">确认签批</a-button>
             </span>
           </a-tooltip>
           <a-button v-if="gate.schedule_status === 'confirmation_required'" v-operation="'confirm_impact'" size="small" class="workspace-action-button workspace-action-button-warning" @click="confirmImpact(gate)">确认排程影响</a-button>
@@ -76,7 +76,6 @@ import dayjs from 'dayjs'
 import type { Dayjs } from 'dayjs'
 import { approveApprovalGate, confirmApprovalScheduleImpact, getScheduleRequest, submitApprovalGate } from '@/services/api'
 import type { ApprovalGate, ApprovalGateStatus, ApprovalGateTaskRef, ApprovalRiskStatus } from '@/types'
-import { isTaskCompleted } from '@/utils/statusMeta'
 
 interface Props { approvalGates: ApprovalGate[] }
 
@@ -253,17 +252,9 @@ function confirmImpact(gate: ApprovalGate) {
 }
 
 function taskNames(tasks: ApprovalGateTaskRef[]) { return tasks.map(task => task.name).join('、') || '-' }
-function incompletePredecessors(gate: ApprovalGate) {
-  return gate.predecessor_tasks.filter(task => !isTaskCompleted(task.status))
-}
-function incompletePredecessorNames(gate: ApprovalGate) {
-  return incompletePredecessors(gate).map(task => task.name).join('、')
-}
-function predecessorsCompleted(gate: ApprovalGate) {
-  return gate.predecessor_tasks.length > 0 && incompletePredecessors(gate).length === 0
-}
 function prerequisiteBlockReason(gate: ApprovalGate) {
-  return predecessorsCompleted(gate) ? '' : `前置任务【${incompletePredecessorNames(gate) || '未配置'}】尚未完成`
+  const names = gate.incomplete_predecessor_names
+  return names.length ? `前置任务【${names.join('、')}】尚未完成` : ''
 }
 function minimumExpectedAt(_gate: ApprovalGate) {
   return ceilToHalfHour(dayjs().add(1, 'millisecond'))

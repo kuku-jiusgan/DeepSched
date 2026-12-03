@@ -22,6 +22,7 @@ from app.services.manual_delay_replan_eligibility_service import (
     manual_delay_replan_fallback_reasons,
 )
 from app.services.scheduler_helpers import is_allowed_calendar_day
+from app.domain.task_delay import has_task_started
 from app.domain.errors import DomainNotFoundError, DomainValidationError
 
 
@@ -54,6 +55,8 @@ def report_task_delay(db, slot_id: int, delay_hours: float, reason: str, operato
     task = db.query(Task).filter(Task.id == slot.task_id).first()
     if not task:
         raise ScheduleDelayNotFoundError("任务不存在")
+    if not has_task_started(task):
+        raise ScheduleDelayInvalidError("任务尚未开始，不能延期使用")
     _logger.info(
         "schedule_delay_requested task_id=%s slot_id=%s project_id=%s "
         "delay_hours=%s cutoff=%s operator=%s",

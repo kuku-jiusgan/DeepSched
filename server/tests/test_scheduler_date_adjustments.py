@@ -312,6 +312,20 @@ class ProbeGoesThroughTheRealEntryPointTest(unittest.TestCase):
 
         self.assertEqual(INFEASIBLE, verdict)
 
+    def test_no_changes_is_not_reported_as_a_feasible_probe(self):
+        from app.services.scheduler_deadline_recommendation import _probe_deadlines
+
+        with patch(
+            "app.services.project_plan_apply_service.apply_project_plan",
+            return_value=SimpleNamespace(status="no_changes"),
+        ):
+            verdict = _probe_deadlines(
+                MagicMock(), object(), {1: datetime(2026, 9, 20, 23, 59)},
+                {"current_project_id": 7},
+            )
+
+        self.assertEqual(UNDETERMINED, verdict)
+
     def test_real_entry_point_timeout_is_undetermined(self):
         from app.services.scheduler_deadline_recommendation import _probe_deadlines
 

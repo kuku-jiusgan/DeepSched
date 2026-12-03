@@ -6,6 +6,7 @@
 
 import unittest
 from datetime import datetime, timedelta
+from unittest.mock import patch
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -40,6 +41,30 @@ class ProjectWindowCapacityTest(unittest.TestCase):
         # 工作日历默认 8:30-20:00，5 个工作日约 57.5 小时。
         self.assertEqual(0, self._deficit(50, 7))
         self.assertGreater(self._deficit(80, 7), 0)
+
+    def test_started_project_uses_full_window_for_total_hours(self):
+        start = datetime(2026, 10, 1)
+        end = datetime(2026, 10, 31, 23, 59, 59)
+        with patch("app.services.project_hours_validation_service.datetime") as clock:
+            clock.now.return_value = datetime(2026, 10, 22, 10)
+
+            deficit = project_window_capacity_deficit(self.db, start, end, 233)
+            validate_project_window_capacity(self.db, start, end, 233)
+
+        self.assertEqual(0, deficit)
+
+    def test_started_project_error_uses_full_window_capacity(self):
+        start = datetime(2026, 10, 1)
+        end = datetime(2026, 10, 31, 23, 59, 59)
+        with patch("app.services.project_hours_validation_service.datetime") as clock:
+            clock.now.return_value = datetime(2026, 10, 22, 10)
+            with self.assertRaises(ProjectWindowCapacityError) as caught:
+                validate_project_window_capacity(self.db, start, end, 400)
+
+        message = str(caught.exception)
+        self.assertIn("2026-10-01 到结题日 2026-10-31", message)
+        self.assertIn("只有 253 小时有效工作时间", message)
+        self.assertIn("还差 147 小时", message)
 
     def test_past_projects_are_out_of_scope(self):
         # 结题日已过时没有工时可排，校验挡住的只是历史数据维护。

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import type { WorkspaceTask } from '@/domains/tasks/workspaceTask'
-import { canNightRunTask, nightRunDisabledReason, nightRunEndTime } from './todayTaskCardUtils'
+import { getDelayText, canNightRunTask, nightRunDisabledReason, nightRunEndTime } from './todayTaskCardUtils'
 
 
 function task(overrides: Partial<WorkspaceTask> = {}): WorkspaceTask {
@@ -83,5 +83,17 @@ describe('night run actions', () => {
   it('disables night run when metadata is missing', () => {
     expect(canNightRunTask(task({ night_run: null }))).toBe(false)
     expect(nightRunEndTime(task({ night_run: null }))).toBeNull()
+  })
+})
+
+describe('delay display', () => {
+  it('shows cumulative hours and the reasons supplied by the backend', () => {
+    const delayed = task({
+      delay: {
+        status: 'delayed', hours: 44,
+        reason: '插入样品检测；插入单项检测', reported_at: '2026-10-22T09:00:00',
+      },
+    })
+    expect(getDelayText(delayed)).toBe('44h · 插入样品检测；插入单项检测')
   })
 })

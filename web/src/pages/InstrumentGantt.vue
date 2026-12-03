@@ -20,6 +20,7 @@
         <a-switch v-model:checked="autoScrollEnabled" size="small" />
         <span>全屏自动滚动</span>
       </span>
+      <PendingApprovalForecastStatus />
     </div>
 
     <a-spin v-if="loading" size="large" style="display: block; margin: 80px auto" />
@@ -74,7 +75,7 @@
             <div v-for="item in getPendingSegments(row.inst.id, row.quarter)"
               :key="'pending-' + item.segment.task_id + '-' + item.segment.segment_index"
               class="gantt-bar gantt-bar-pending" :style="item.style"
-              :title="pendingSegmentTitle(item.segment)">
+              :title="`${taskTitleText(item.segment)}\n${pendingSegmentTitle(item.segment)}`">
               <span class="bar-label">
                 <span class="bar-project">{{ item.segment.project_code }}</span>
                 <span class="bar-task">{{ item.segment.task_name }} · 待签批</span>
@@ -119,12 +120,18 @@
     </div>
 
     <div v-if="hoveredSlot" class="gantt-tooltip" :style="tooltipStyle">
-      <div class="tooltip-title">{{ hoveredSlot.task_name }}</div>
+      <div class="tooltip-title">{{ taskTitleText(hoveredSlot) }}</div>
       <div class="tooltip-row"><span>类型</span>{{ hoveredSlot.isBridgeReservation ? '非仪器任务' : hoveredSlot.status === 'fault' ? '仪器故障' : getTaskTypeLabel(hoveredSlot.task_type) }}</div>
       <div class="tooltip-row"><span>项目</span>{{ getBarProjectText(hoveredSlot) }}</div>
       <div class="tooltip-row"><span>负责人</span>{{ hoveredSlot.assignee_name || '-' }}</div>
       <div class="tooltip-row"><span>状态</span>{{ statusLabel(hoveredSlot) }}</div>
-      <template v-if="showsExecutionSections(hoveredSlot)">
+      <template v-if="hoveredSlot.night_run_actual_window">
+        <div class="tooltip-section">夜间运行</div>
+        <div class="tooltip-row"><span>计划区间</span>{{ slotPlanRangeText(hoveredSlot) }}</div>
+        <div class="tooltip-row"><span>实际开始</span>{{ nightRunActualStartText(hoveredSlot.night_run_actual_window) }}</div>
+        <div class="tooltip-row"><span>实际结束</span>{{ nightRunActualEndText(hoveredSlot.night_run_actual_window) }}</div>
+      </template>
+      <template v-else-if="showsExecutionSections(hoveredSlot)">
         <div class="tooltip-section">任务整体执行</div>
         <div class="tooltip-row"><span>实际开始</span>{{ taskActualStartText(hoveredSlot) }}</div>
         <div class="tooltip-row"><span>实际结束</span>{{ taskActualEndText(hoveredSlot) }}</div>
@@ -145,14 +152,18 @@
 </template>
 
 <script setup lang="ts">
+import PendingApprovalForecastStatus from '@/components/PendingApprovalForecastStatus.vue'
 import { useInstrumentGanttPage } from './instrumentGanttPage'
 import {
   bridgeActualRangeText,
+  nightRunActualEndText,
+  nightRunActualStartText,
   showsExecutionSections,
   slotActualRangeText,
   slotPlanRangeText,
   taskActualEndText,
   taskActualStartText,
+  taskTitleText,
 } from './instrumentGanttTooltipText'
 
 const {

@@ -58,6 +58,7 @@ class WorkspaceTaskOut(BaseModel):
     project_name: str | None = None
     project_code: str | None = None
     execution_status: str
+    can_report_delay: bool = False
     est_duration_hours: float | None = None
     completion_ready: bool = False
     actual_duration_hours: float | None = None
@@ -83,6 +84,7 @@ class AgendaItemOut(BaseModel):
     task_status: str
     slot_status: str
     execution_status: str
+    can_report_delay: bool = False
     project_id: int
     project_code: str
     project_name: str

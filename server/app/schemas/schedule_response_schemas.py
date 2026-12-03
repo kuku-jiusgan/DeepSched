@@ -4,6 +4,11 @@ from typing import List, Literal, Optional
 from pydantic import BaseModel, Field
 
 
+class NightRunActualWindowOut(BaseModel):
+    start: datetime | None
+    end: datetime | None
+
+
 class ProjectScheduleImpact(BaseModel):
     project_id: int
     project_code: str

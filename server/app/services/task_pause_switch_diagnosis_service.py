@@ -29,7 +29,7 @@ from app.services.task_pause_switch_context_service import (
 _logger = logging.getLogger(__name__)
 
 FEASIBLE = "feasible"          # 放开结题日就排得下，可以逐项目算超期
-INFEASIBLE = "infeasible"      # 求解器证明了放开也排不下
+INFEASIBLE = "infeasible"      # 放开结题日期后，当前计算窗口内仍不可行
 UNDETERMINED = "undetermined"  # 求解超时，什么也没证明
 
 
@@ -43,9 +43,9 @@ def diagnose_pause_switch_failure(
     """Explain a failed pause-and-switch in terms of project deadlines."""
     context = build_pause_switch_context(db, source_slot, target_slot, started_at)
     parties = _switch_parties(db, context)
-    status, completions = _relaxed_replan(db, context, source_slot, target_slot)
+    status, completions, horizon_end = _relaxed_replan(db, context, source_slot, target_slot)
     if status == INFEASIBLE:
-        return _conflict_failure(context, parties, solver_message)
+        return _conflict_failure(context, parties, solver_message, horizon_end)
     overruns = _overruns(db, completions) if status == FEASIBLE else []
     if overruns:
         return _overrun_failure(context, parties, overruns)
@@ -57,7 +57,7 @@ def diagnose_pause_switch_failure(
             "target_task_id=%s closure_task_ids=%s",
             context.source_task_id, context.target_task_id, sorted(context.task_ids),
         )
-    return _undetermined_failure(context, parties, solver_message)
+    return _undetermined_failure(context, parties, solver_message, horizon_end)
 
 
 def _relaxed_replan(
@@ -65,7 +65,7 @@ def _relaxed_replan(
     context: PauseSwitchContext,
     source_slot: TimeSlot,
     target_slot: TimeSlot,
-) -> tuple[str, dict[int, dict[int, datetime]] | None]:
+) -> tuple[str, dict[int, dict[int, datetime]] | None, datetime]:
     """放开全部结题日期再跑一遍这次切换，返回各项目下每个任务的预计完工时间。
 
     与正式求解共用完整任务范围；放开结题日期后，窗口也须预留外部前置
@@ -104,14 +104,14 @@ def _relaxed_replan(
             return (
                 INFEASIBLE if result.get("solver_status") == "INFEASIBLE"
                 else UNDETERMINED
-            ), None
+            ), None, horizon_end
         db.flush()
         options = load_working_options(db, context.switch_time)
         projects = db.query(Project).filter(Project.id.in_(project_ids)).all()
         return FEASIBLE, {
             project.id: _task_completions(db, project, options)
             for project in projects
-        }
+        }, horizon_end
     finally:
         savepoint.rollback()
         db.expire_all()
@@ -184,6 +184,7 @@ def _overrun_failure(context: PauseSwitchContext, parties: dict, overruns: list[
             "title": "暂停并切换失败",
             "kind": "project_deadline_overrun",
             "summary": f"本次切换会导致 {len(overruns)} 个项目超出结题日期",
+            "reason": message,
             "switch_time": _format_moment(context.switch_time),
             **parties,
             "overruns": overruns,
@@ -191,53 +192,58 @@ def _overrun_failure(context: PauseSwitchContext, parties: dict, overruns: list[
     }
 
 
-def _conflict_failure(context: PauseSwitchContext, parties: dict, solver_message: str | None) -> dict:
-    """求解器证明了放开结题日期也排不下。
-
-    只有 INFEASIBLE 才证明存在约束冲突。不能把求解超时说成冲突，
-    也不能在没有证据时让用户修改结题日期。
-    """
-    message = "暂停并切换失败：放开全部项目结题日期后仍排不下，属于排程约束冲突，改日期解决不了。"
+def _conflict_failure(
+    context: PauseSwitchContext, parties: dict,
+    solver_message: str | None, horizon_end: datetime,
+) -> dict:
+    """只报告求解器在当前计算窗口内证明的不可行。"""
+    reason = "放开项目结题日期后，当前计算窗口内仍无法满足排程约束。"
     return _failure(
-        context, parties, message,
+        context, parties, reason,
         kind="scheduling_conflict",
-        summary="排程约束冲突，不是结题日期的问题",
+        summary="当前计算窗口内存在排程约束冲突",
         solver_message=solver_message,
+        horizon_end=horizon_end,
     )
 
 
 def _undetermined_failure(
     context: PauseSwitchContext, parties: dict, solver_message: str | None,
+    horizon_end: datetime,
 ) -> dict:
     """复算没能在时限内给出结论。
 
     没有结论就如实说没有结论。把超时说成"排程约束冲突"或者随便挑个项目让人去
     延期，都是拿一个没验证过的判断冒充结论。
     """
-    message = "暂停并切换失败：诊断未能在限定时间内算出结论，请稍后重试；若反复出现请联系管理员。"
+    reason = "诊断未能在限定时间内算出结论，请稍后重试；若反复出现请联系管理员。"
     return _failure(
-        context, parties, message,
+        context, parties, reason,
         kind="undetermined",
         summary="未能判定失败原因",
         solver_message=solver_message,
+        horizon_end=horizon_end,
     )
 
 
 def _failure(
     context: PauseSwitchContext,
     parties: dict,
-    message: str,
+    reason: str,
     *,
     kind: str,
     summary: str,
     solver_message: str | None,
+    horizon_end: datetime,
 ) -> dict:
     return {
-        "message": message,
+        "message": f"暂停并切换失败：{reason}",
         "pause_switch_failure": {
             "title": "暂停并切换失败",
             "kind": kind,
             "summary": summary,
+            "reason": reason,
+            "planning_end_at": _format_moment(horizon_end),
             # 求解器的原话留在这里：界面上不显眼，但它是排查这类失败唯一的线索，
             # 换成一句好听的概括就等于把证据丢了。
             "solver_message": solver_message,

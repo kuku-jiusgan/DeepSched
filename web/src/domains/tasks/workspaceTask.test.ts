@@ -131,3 +131,12 @@ describe('workspace task selectors', () => {
     expect(canStartWorkspaceTask(runningContinuation)).toBe(false)
   })
 })
+
+describe('delay eligibility metadata', () => {
+  it('uses the backend decision even when the task has an actual start', () => {
+    const value = { ...task(), actual_start: '2026-07-20T08:30:00' }
+    expect(normalizeWorkspaceTask({ ...value, can_report_delay: false }).can_report_delay).toBe(false)
+    expect(normalizeWorkspaceTask({ ...value, can_report_delay: true }).can_report_delay).toBe(true)
+    expect(normalizeWorkspaceTask(value).can_report_delay).toBe(false)
+  })
+})

@@ -12,6 +12,7 @@ function item(overrides: Partial<AgendaItem> = {}): AgendaItem {
     task_status: 'scheduled',
     slot_status: 'scheduled',
     execution_status: 'scheduled',
+    can_report_delay: false,
     project_id: 1,
     project_code: 'XM-001',
     project_name: '测试项目',

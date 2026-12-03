@@ -1,15 +1,33 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 
 from app.domain.errors import DomainConflictError
-from app.models import Task, TaskExecutionSegment, TimeSlot
+from app.repositories.actual_hours_repository import load_actual_hours_records
 from app.services.instrument_working_time_service import load_working_time_context
 from app.services.scheduler_helpers import is_allowed_calendar_day
 
 
 TimeRange = tuple[datetime, datetime]
-ResourceRange = tuple[datetime, datetime, int | None]
+
+
+@dataclass(frozen=True)
+class ActualWorkRange:
+    start: datetime
+    end: datetime
+    instrument_id: int | None
+    operator_id: int | None
+    is_running: bool = False
+
+
+@dataclass(frozen=True)
+class ActualHoursDetail:
+    task_id: int
+    operator_id: int | None
+    actual_start: datetime
+    actual_end: datetime | None
+    actual_hours: float
 
 
 def project_actual_hours_map(db, projects) -> dict[int, float]:
@@ -32,51 +50,119 @@ def project_actual_hours_map(db, projects) -> dict[int, float]:
 
 
 def task_actual_hours_map(db, task_ids) -> dict[int, float]:
+    by_operator = task_operator_actual_hours_map(db, task_ids)
+    return {
+        task_id: round(sum(hours.values()), 2)
+        for task_id, hours in by_operator.items()
+    }
+
+
+def task_operator_actual_hours_map(
+    db,
+    task_ids,
+    *,
+    window_start: datetime | None = None,
+    window_end: datetime | None = None,
+    as_of: datetime | None = None,
+) -> dict[int, dict[int | None, float]]:
     task_ids = set(task_ids)
-    totals = {task_id: 0.0 for task_id in task_ids}
+    totals: dict[int, dict[int | None, float]] = {task_id: {} for task_id in task_ids}
+    details = task_actual_hours_details(
+        db, task_ids, window_start=window_start, window_end=window_end, as_of=as_of,
+    )
+    for item in details:
+        person = totals[item.task_id]
+        person[item.operator_id] = person.get(item.operator_id, 0.0) + item.actual_hours
+    return totals
+
+
+def task_actual_hours_details(
+    db,
+    task_ids,
+    *,
+    window_start: datetime | None = None,
+    window_end: datetime | None = None,
+    as_of: datetime | None = None,
+) -> list[ActualHoursDetail]:
+    task_ids = set(task_ids)
     if not task_ids:
-        return totals
-    segments = db.query(TaskExecutionSegment).filter(TaskExecutionSegment.task_id.in_(task_ids)).all()
-    slots = db.query(TimeSlot).filter(TimeSlot.task_id.in_(task_ids)).all()
-    tasks = db.query(Task).filter(Task.id.in_(task_ids)).all()
+        return []
+    tasks, segments, slots = load_actual_hours_records(db, task_ids)
     completed_task_ids = {
         task.id for task in tasks if task.status in {"done", "completed"}
     }
     ranges_by_task = _actual_ranges_by_task(
-        task_ids, segments, slots, completed_task_ids,
+        {task.id: task for task in tasks}, segments, slots, completed_task_ids, as_of,
     )
+    ranges_by_task = _clip_actual_ranges(ranges_by_task, window_start, window_end)
     all_ranges = [item for ranges in ranges_by_task.values() for item in ranges]
     if not all_ranges:
-        return totals
+        return []
 
-    overall_start = min(start for start, _, _ in all_ranges)
-    overall_end = max(end for _, end, _ in all_ranges)
+    overall_start = min(item.start for item in all_ranges)
+    overall_end = max(item.end for item in all_ranges)
     context = load_working_time_context(db, overall_start, overall_end)
     working_ranges: dict[int | None, list[TimeRange]] = {}
+    details = []
     for task_id, actual_ranges in ranges_by_task.items():
-        hours = 0.0
-        for start, end, instrument_id in actual_ranges:
+        for item in actual_ranges:
+            instrument_id = item.instrument_id
             if instrument_id not in working_ranges:
                 working_ranges[instrument_id] = _working_ranges(
                     context, overall_start, overall_end, instrument_id,
                 )
-            hours += _hours_within([(start, end)], working_ranges[instrument_id])
-        totals[task_id] = hours
-    return {task_id: round(hours, 2) for task_id, hours in totals.items()}
+            details.extend(_daily_actual_hours(task_id, item, working_ranges[instrument_id]))
+    return details
+
+
+def _daily_actual_hours(task_id, item: ActualWorkRange, boundaries: list[TimeRange]):
+    details = []
+    for boundary_start, boundary_end in boundaries:
+        hours = _hours_within([(item.start, item.end)], [(boundary_start, boundary_end)])
+        if hours <= 0:
+            continue
+        start = max(item.start, boundary_start)
+        end = min(item.end, boundary_end)
+        details.append(ActualHoursDetail(
+            task_id=task_id, operator_id=item.operator_id, actual_start=start,
+            actual_end=None if item.is_running and end == item.end else end,
+            actual_hours=hours,
+        ))
+    return details
+
+
+def _clip_actual_ranges(ranges_by_task, window_start, window_end):
+    result = {}
+    for task_id, ranges in ranges_by_task.items():
+        result[task_id] = []
+        for item in ranges:
+            start = max(item.start, window_start) if window_start else item.start
+            end = min(item.end, window_end) if window_end else item.end
+            if end > start:
+                result[task_id].append(ActualWorkRange(
+                    start, end, item.instrument_id, item.operator_id,
+                    item.is_running and end == item.end,
+                ))
+    return result
 
 
 def _actual_ranges_by_task(
-    task_ids,
+    tasks,
     segments,
     slots,
     completed_task_ids: set[int] | None = None,
-) -> dict[int, list[ResourceRange]]:
-    now = datetime.now()
+    as_of: datetime | None = None,
+) -> dict[int, list[ActualWorkRange]]:
+    now = as_of if as_of is not None else datetime.now()
     completed_task_ids = completed_task_ids or set()
-    result = {task_id: [] for task_id in task_ids}
+    result = {task_id: [] for task_id in tasks}
     slots_by_id = {slot.id: slot for slot in slots}
     segmented_task_ids = set()
     for segment in segments:
+        segmented_task_ids.add(segment.task_id)
+        slot = slots_by_id.get(segment.slot_id)
+        if slot is not None and slot.is_night_run:
+            continue
         if segment.ended_at is None and segment.task_id in completed_task_ids:
             task = segment.task
             project = task.project if task else None
@@ -92,17 +178,22 @@ def _actual_ranges_by_task(
         instrument_id = segment.instrument_id
         if instrument_id is None and segment.slot_id in slots_by_id:
             instrument_id = slots_by_id[segment.slot_id].instrument_id
-        result[segment.task_id].append((segment.started_at, segment.ended_at or now, instrument_id))
-        segmented_task_ids.add(segment.task_id)
+        result[segment.task_id].append(ActualWorkRange(
+            segment.started_at, segment.ended_at or now, instrument_id, segment.operator_id,
+            segment.ended_at is None,
+        ))
     for slot in slots:
         # Execution segments are the authoritative source. Slot ranges are
         # retained only for legacy tasks that have no execution history.
-        if slot.task_id in segmented_task_ids or slot.status not in {"completed", "running"} or not slot.actual_start:
+        if slot.task_id in segmented_task_ids or slot.is_night_run or slot.status not in {"completed", "running"} or not slot.actual_start:
             continue
         start = max(slot.actual_start, slot.plan_start)
         end = slot.actual_end or now
         if end > start:
-            result[slot.task_id].append((start, end, slot.instrument_id))
+            result[slot.task_id].append(ActualWorkRange(
+                start, end, slot.instrument_id, tasks[slot.task_id].assignee_id,
+                slot.actual_end is None,
+            ))
     return result
 
 

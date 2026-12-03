@@ -36,11 +36,11 @@
                 </div>
                 <div class="fault-summary-item">
                   <span class="fault-summary-label">影响任务</span>
-                  <strong>{{ fault.affected_tasks?.length || 0 }} 个</strong>
+                  <strong>{{ fault.affected_tasks == null ? '—' : `${fault.affected_tasks.length} 个` }}</strong>
                 </div>
                 <div class="fault-summary-item" :class="{ highlight: fault.schedule_impact?.risk_tasks }">
                   <span class="fault-summary-label">超期预警</span>
-                  <strong>{{ fault.schedule_impact?.risk_tasks || 0 }} 个</strong>
+                  <strong>{{ fault.schedule_impact?.risk_tasks == null ? '—' : `${fault.schedule_impact.risk_tasks} 个` }}</strong>
                 </div>
               </div>
 

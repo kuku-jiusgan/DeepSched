@@ -352,12 +352,27 @@ class TaskExecutionServiceTest(unittest.TestCase):
         self.slot.actual_end = datetime.now() - timedelta(minutes=10)
         self.db.commit()
 
+        historical_times = (self.slot.actual_start, self.slot.actual_end)
+        self.db.add(TaskExecutionSegment(
+            task_id=self.task.id, slot_id=self.slot.id,
+            started_at=self.slot.actual_start, ended_at=self.slot.actual_end,
+            end_reason="pause",
+        ))
+        self.db.commit()
         start_task_execution(self.db, self.slot.id)
+        self.db.flush()
 
         self.assertEqual("running", self.task.status)
-        self.assertEqual("running", self.slot.status)
-        self.assertIsNotNone(self.slot.actual_start)
-        self.assertIsNone(self.slot.actual_end)
+        self.assertEqual("paused", self.slot.status)
+        self.assertEqual("superseded", self.slot.lifecycle_status)
+        self.assertEqual(historical_times, (self.slot.actual_start, self.slot.actual_end))
+        segment = self.db.query(TaskExecutionSegment).filter_by(ended_at=None).one()
+        continuation = self.db.get(TimeSlot, segment.slot_id)
+        self.assertNotEqual(self.slot.id, continuation.id)
+        self.assertEqual("running", continuation.status)
+        self.assertEqual(historical_times[1], continuation.plan_start)
+        self.assertEqual(self.slot.plan_end, continuation.plan_end)
+        self.assertEqual(2, self.db.query(TaskExecutionSegment).count())
 
     def test_start_ignores_superseded_open_slot_when_reconciling_running_state(self):
         self.predecessor.status = "done"
@@ -394,7 +409,7 @@ class TaskExecutionServiceTest(unittest.TestCase):
         previous_slot = TimeSlot(
             id=3, task_id=3, instrument_id=1,
             plan_start=self.slot.plan_start - timedelta(minutes=5),
-            plan_end=self.slot.plan_start,
+            plan_end=self.slot.plan_start - timedelta(minutes=5),
             status="paused", tier="confirmed",
         )
         self.db.add_all([previous_task, previous_slot])
@@ -414,7 +429,7 @@ class TaskExecutionServiceTest(unittest.TestCase):
         self.slot.actual_end = self.slot.plan_end
         self.db.commit()
 
-        with self.assertRaisesRegex(TaskExecutionInvalidError, "没有可恢复的未来活动时间槽"):
+        with self.assertRaisesRegex(TaskExecutionInvalidError, "没有可开始的未来活动时间槽"):
             start_task_execution(self.db, self.slot.id)
 
 

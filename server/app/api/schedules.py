@@ -56,7 +56,9 @@ from app.domain.task_schedule import (
     actual_task_window as _task_actual_window,
     select_actionable_segment as _select_workspace_slot,
 )
+from app.domain.slot_actual_window import slot_actual_window as _slot_actual_window
 from app.domain.task_status import resolve_task_execution_status
+from app.domain.task_hierarchy import top_level_task_name
 from app.domain.errors import DomainError
 from app.repositories.workspace_repository import (
     filter_workspace_tasks_by_user as _filter_workspace_tasks_by_user,
@@ -65,7 +67,7 @@ from app.repositories.workspace_repository import (
 from app.api.users import require_authenticated_user
 from app.api.access import require_management_user, require_slot_operator
 from app.services.schedule_diagnostic_service import get_schedule_diagnostic
-from app.domain.night_run import night_slot_status
+from app.domain.night_run import night_slot_actual_window, night_slot_status
 
 router = APIRouter(prefix="/api/v1/schedules", tags=["schedules"])
 
@@ -93,7 +95,9 @@ def list_timeslots(
         joinedload(TimeSlot.instrument),
         joinedload(TimeSlot.task).joinedload(Task.project),
         joinedload(TimeSlot.task).joinedload(Task.assignee),
+        joinedload(TimeSlot.task).joinedload(Task.parent),
         joinedload(TimeSlot.task).selectinload(Task.execution_segments),
+        joinedload(TimeSlot.task).selectinload(Task.time_slots),
     ).filter(TimeSlot.lifecycle_status == "active")
     if start_date:
         q = q.filter(TimeSlot.plan_end > start_date)
@@ -416,6 +420,7 @@ def _enrich_slot(
     delay_logs: dict[tuple[str, int], list[tuple[AuditLog, dict]]] | None = None,
     working_context=None,
 ) -> TimeSlotOut:
+    current_time = datetime.now()
     task = slot.task
     inst = slot.instrument
     proj = task.project if task else None
@@ -431,7 +436,7 @@ def _enrich_slot(
         if task and task.status in {"done", "completed"}
         else None
     )
-    actual_start, actual_end = _slot_actual_window(task, slot)
+    actual_start, actual_end = _slot_actual_window(task, slot, current_time)
     return TimeSlotOut(
         id=slot.id, schedule_run_id=slot.schedule_run_id,
         task_id=slot.task_id, instrument_id=slot.instrument_id,
@@ -439,11 +444,13 @@ def _enrich_slot(
         actual_start=actual_start, actual_end=actual_end,
         task_actual_start=task_actual_start, task_actual_end=task_actual_end,
         is_night_run=bool(slot.is_night_run),
+        night_run_actual_window=night_slot_actual_window(slot, current_time),
         display_spans=_slot_display_spans(db, slot, actual_start, actual_end, working_context),
         tier=slot.tier,
-        status=night_slot_status(slot, datetime.now()) if slot.is_night_run else slot.status,
-        execution_status=_slot_execution_status(slot, task),
+        status=night_slot_status(slot, current_time) if slot.is_night_run else slot.status,
+        execution_status=_slot_execution_status(slot, task, current_time),
         task_name=task.name if task else None,
+        top_level_task_name=top_level_task_name(task) if task else None,
         task_type=task.task_type if task else None,
         task_status=task.status if task else None,
         delay_status=task.delay_status if task else "not_delayed",
@@ -458,9 +465,9 @@ def _enrich_slot(
     )
 
 
-def _slot_execution_status(slot: TimeSlot, task: Task | None) -> str:
+def _slot_execution_status(slot: TimeSlot, task: Task | None, now: datetime | None = None) -> str:
     if slot.is_night_run:
-        return night_slot_status(slot, datetime.now())
+        return night_slot_status(slot, now or datetime.now())
     # 口径统一：时间槽的显示状态跟着任务当前状态走，历史段不按各自结果单独显示。
     # 曾经把"被暂停打断的那一段"固定成暂停，但同样跑过的、正常做到收工的段仍然
     # 跟着任务显示运行中，两种历史段一冻一跟，反而不一致。
@@ -500,15 +507,6 @@ def _slot_display_spans(
         return [(start, end)]
     return working_time_spans(db, start, end, slot.instrument_id, working_context)
 
-
-def _slot_actual_window(task: Task | None, slot: TimeSlot):
-    if slot.actual_start and slot.actual_end:
-        return slot.actual_start, slot.actual_end
-    if task:
-        for segment in task.execution_segments:
-            if segment.slot_id == slot.id and segment.started_at and segment.ended_at:
-                return segment.started_at, segment.ended_at
-    return slot.actual_start, slot.actual_end
 
 def _latest_delay_fields(
     task_id: int,

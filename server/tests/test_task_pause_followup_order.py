@@ -206,6 +206,9 @@ class TaskPauseFollowupOrderTest(unittest.TestCase):
         target_end = source_end + timedelta(hours=3)
         source_slot = self._slot(source, source_start, source_end)
         target_slot = self._slot(target, target_start, target_end)
+        source.status = "running"
+        source_slot.status = "running"
+        source_slot.actual_start = source_start
         self.db.commit()
 
         with patch(
@@ -233,7 +236,7 @@ class TaskPauseFollowupOrderTest(unittest.TestCase):
         self.assertEqual(source_end, source_slot.plan_end)
         self.assertIsNone(source_slot.actual_end)
         self.assertEqual("active", source_slot.lifecycle_status)
-        self.assertEqual("scheduled", source.status)
+        self.assertEqual("running", source.status)
         self.assertEqual(target_start, target_slot.plan_start)
         self.assertEqual(target_end, target_slot.plan_end)
         self.assertEqual("active", target_slot.lifecycle_status)

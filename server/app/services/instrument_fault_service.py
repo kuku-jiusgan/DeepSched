@@ -6,7 +6,6 @@ from datetime import datetime
 from app.models import AuditLog, Instrument, InstrumentFault
 from app.services.instrument_fault_schedule_service import (
     InstrumentFaultScheduleConflict,
-    fault_affected_tasks,
     shift_faulted_instrument_slots,
 )
 from app.services.instrument_fault_interruption_service import (
@@ -14,6 +13,7 @@ from app.services.instrument_fault_interruption_service import (
     resume_fault_interrupted_tasks,
 )
 from app.services.schedule_early_completion_replan_service import replan_released_resource_queue
+from app.services.fault_replan_validation_service import ensure_fault_instrument_queue_complete
 
 
 _logger = logging.getLogger(__name__)
@@ -66,12 +66,16 @@ def report_fault(db, instrument_id: int, description: str, estimated_resolved_at
     fault = InstrumentFault(
         instrument_id=instrument_id,
         description=description,
+        reported_at=now,
         estimated_resolved_at=estimated_resolved_at,
         resolved_at=resolved_at,
         status="resolved" if is_resolved else "open",
     )
     db.add(fault)
-    impact = {"shifted_slots": 0, "affected_tasks": 0, "notified_users": 0}
+    impact = {
+        "shifted_slots": 0, "affected_tasks": 0, "notified_users": 0,
+        "risk_tasks": 0, "affected_task_details": [],
+    }
     if not is_resolved:
         try:
             impact = shift_faulted_instrument_slots(
@@ -81,10 +85,12 @@ def report_fault(db, instrument_id: int, description: str, estimated_resolved_at
                 estimated_resolved_at,
             )
         except InstrumentFaultScheduleConflict as exc:
-            fault.schedule_impact = exc.impact
-            fault.affected_tasks = exc.impact.get("affected_task_details", [])
-            db.commit()
-            raise InstrumentFaultConflictError(str(exc), exc.impact)
+            _logger.warning(
+                "instrument_fault_report_replan_failed instrument_id=%s", instrument_id,
+                exc_info=True,
+            )
+            db.rollback()
+            raise InstrumentFaultConflictError(str(exc), exc.impact) from exc
     db.flush()
     _record_fault_impact(db, fault.id, impact)
     db.commit()
@@ -96,11 +102,9 @@ def report_fault(db, instrument_id: int, description: str, estimated_resolved_at
 
 def _attach_fault_impact(db, fault: InstrumentFault) -> None:
     impact = _stored_fault_impact(db, fault.id)
-    if impact is None:
-        fault.affected_tasks = fault_affected_tasks(db, fault)
-        return
+    # 历史影响只使用当时保存的快照。缺失时返回 null，不能用当前排程重算。
     fault.schedule_impact = impact
-    fault.affected_tasks = impact.get("affected_task_details", [])
+    fault.affected_tasks = None if impact is None else impact.get("affected_task_details", [])
 
 
 def _stored_fault_impact(db, fault_id: int) -> dict | None:
@@ -141,39 +145,41 @@ def resolve_fault(db, instrument_id: int, fault_id: int, operator_id: int | None
     if not fault:
         return None
 
-    resolved_at = datetime.now()
+    try:
+        _apply_fault_resolution(db, fault, datetime.now(), operator_id)
+        db.commit()
+    except InstrumentFaultScheduleConflict as exc:
+        db.rollback()
+        raise InstrumentFaultConflictError(str(exc), exc.impact) from exc
+    except Exception:
+        db.rollback()
+        _logger.exception("fault_resolution_failed instrument_id=%s fault_id=%s", instrument_id, fault_id)
+        raise
+    db.refresh(fault)
+    _attach_fault_impact(db, fault)
+    return fault
+
+
+def _apply_fault_resolution(db, fault: InstrumentFault, resolved_at: datetime, operator_id: int | None) -> None:
     fault.resolved_at = resolved_at
     fault.status = "resolved"
-    instrument = db.query(Instrument).filter(Instrument.id == instrument_id).first()
+    instrument = db.query(Instrument).filter(Instrument.id == fault.instrument_id).first()
     if instrument:
         instrument.status = "idle"
     db.flush()
     # 这次故障暂停的任务，剩余工时先跟着下面的重排走到真实的维修完成时间上，
     # 再自动恢复为进行中——不能留在按预计维修时间排出来的位置，也不该让人再点一次继续。
-    interrupted_task_ids = fault_interrupted_task_ids(db, instrument_id, fault.reported_at)
-    if fault.estimated_resolved_at and resolved_at > fault.estimated_resolved_at:
-        if instrument:
-            try:
-                shift_faulted_instrument_slots(
-                    db,
-                    instrument,
-                    fault.estimated_resolved_at,
-                    resolved_at,
-                )
-            except InstrumentFaultScheduleConflict as exc:
-                raise InstrumentFaultConflictError(str(exc), exc.impact) from exc
-    elif fault.estimated_resolved_at and resolved_at < fault.estimated_resolved_at and instrument:
-        try:
-            replan_released_resource_queue(
+    interrupted_task_ids = fault_interrupted_task_ids(db, fault.instrument_id, fault.reported_at)
+    if instrument:
+        # 所有维修完成路径都先处理过期的未执行排程，包括准时完成和提前完成。
+        shift_faulted_instrument_slots(
+            db, instrument, min(fault.estimated_resolved_at or resolved_at, resolved_at), resolved_at,
+        )
+        if fault.estimated_resolved_at and resolved_at < fault.estimated_resolved_at:
+            result = replan_released_resource_queue(
                 db, instrument.id, resolved_at, extra_task_ids=interrupted_task_ids,
             )
-        except Exception:
-            _logger.exception(
-                "early_fault_resolution_replan_failed instrument_id=%s fault_id=%s",
-                instrument.id,
-                fault.id,
-            )
+            if result.get("status") != "ok":
+                raise InstrumentFaultScheduleConflict(result.get("message", "维修完成后无法重排任务队列"), {})
+        ensure_fault_instrument_queue_complete(db, instrument.id, resolved_at)
     resume_fault_interrupted_tasks(db, interrupted_task_ids, resolved_at, operator_id)
-    db.commit()
-    db.refresh(fault)
-    return fault

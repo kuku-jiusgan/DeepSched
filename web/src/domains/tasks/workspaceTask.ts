@@ -47,6 +47,7 @@ export interface WorkspaceTask {
   project_code: string | null
   execution_status: string
   est_duration_hours: number | null
+  can_report_delay?: boolean
   completion_ready?: boolean
   actual_duration_hours?: number | null
   task_window: TaskTimeWindow
@@ -92,6 +93,7 @@ export function normalizeWorkspaceTask(value: unknown): WorkspaceTask {
     project_code: stringValue(task.project_code),
     execution_status: stringValue(task.execution_status) || stringValue(task.status) || 'pending',
     est_duration_hours: numberValue(task.est_duration_hours),
+    can_report_delay: task.can_report_delay === true,
     actual_duration_hours: numberValue(task.actual_duration_hours),
     task_window: {
       start: stringValue(taskWindow.start) || stringValue(task.task_plan_start) || stringValue(task.plan_start),

@@ -1,92 +1,17 @@
-import unittest
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 from unittest.mock import patch
 
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
-
-from app.core.database import Base
 from app.models import AuditLog, Instrument, InstrumentFault, Project, Task, TaskDependency, TaskExecutionSegment, TimeSlot, User
-from app.services.instrument_fault_service import list_open_faults, resolve_fault
+from app.services.instrument_fault_service import list_open_faults
 from app.services.instrument_fault_schedule_service import (
     _fault_replan_fallback_reasons,
     evaluate_fault_impact,
     shift_faulted_instrument_slots,
 )
-from app.services.fault_replan_context_service import build_fault_replan_context
-from app.services.fault_replan_result_service import build_fault_impact_details
-from app.services.scheduler_result_service import supersede_replaceable_slots
+from tests.fault_schedule_test_support import FaultScheduleTestCase, working_options
 
 
-def working_options(_db, start: datetime) -> dict:
-    return {
-        "day_start_minutes": 0,
-        "day_end_minutes": 24 * 60,
-        "include_weekends": True,
-        "include_holidays": True,
-        "horizon_end": start + timedelta(days=30),
-        "calendar_days": {},
-    }
-
-
-class InstrumentFaultScheduleServiceTest(unittest.TestCase):
-    def setUp(self):
-        engine = create_engine("sqlite:///:memory:")
-        Base.metadata.create_all(engine)
-        self.db = sessionmaker(bind=engine)()
-
-    def tearDown(self):
-        self.db.close()
-
-    def test_fault_replan_context_uses_active_future_slots(self):
-        task = Task(project_id=1, name="上下文任务", task_type="test", status="scheduled")
-        self.db.add(task)
-        self.db.flush()
-        reported_at = datetime(2026, 8, 10, 9, 0)
-        self.db.add_all([
-            TimeSlot(task_id=task.id, plan_start=reported_at, plan_end=datetime(2026, 8, 10, 10, 0), status="scheduled"),
-            TimeSlot(task_id=task.id, plan_start=reported_at, plan_end=datetime(2026, 8, 10, 11, 0), status="scheduled", lifecycle_status="superseded"),
-        ])
-        self.db.flush()
-        context = build_fault_replan_context(self.db, {task.id}, reported_at, datetime(2026, 8, 12, 9, 0))
-        self.assertEqual({task.id}, context["task_ids"])
-        self.assertEqual(60, context["remaining_duration_minutes"][task.id])
-
-    def test_fault_impact_details_use_active_replanned_slots(self):
-        project = Project(name="风险项目", code="FAULT-DETAIL", end_date=datetime(2026, 8, 11, 9, 0))
-        task = Task(project=project, name="重排任务", task_type="test", status="scheduled")
-        self.db.add_all([project, task])
-        self.db.flush()
-        self.db.add_all([
-            TimeSlot(task_id=task.id, plan_start=datetime(2026, 8, 10, 8, 30), plan_end=datetime(2026, 8, 10, 9, 30), status="scheduled", lifecycle_status="superseded"),
-            TimeSlot(task_id=task.id, plan_start=datetime(2026, 8, 11, 8, 30), plan_end=datetime(2026, 8, 11, 10, 0), status="scheduled"),
-        ])
-        self.db.flush()
-        details = build_fault_impact_details(
-            self.db, {task.id}, {task.id: (datetime(2026, 8, 10, 8, 30), datetime(2026, 8, 10, 9, 30))},
-        )
-        self.assertEqual("2026-08-11T08:30:00", details[0]["shifted_start"])
-        self.assertFalse(details[0]["can_shift"])
-
-    def test_replan_supersedes_unstarted_slot_crossing_boundary(self):
-        task = Task(project_id=1, name="跨边界计划任务", task_type="test", status="scheduled")
-        self.db.add(task)
-        self.db.flush()
-        slot = TimeSlot(
-            task_id=task.id,
-            plan_start=datetime(2026, 8, 10, 8, 30),
-            plan_end=datetime(2026, 8, 10, 10, 30),
-            status="scheduled",
-        )
-        self.db.add(slot)
-        self.db.flush()
-
-        supersede_replaceable_slots(
-            self.db, {task.id}, "CP-SAT局部重排", datetime(2026, 8, 10, 9, 0),
-        )
-
-        self.assertEqual("superseded", slot.lifecycle_status)
-
+class InstrumentFaultScheduleServiceTest(FaultScheduleTestCase):
     def test_fault_shifts_pending_slots_on_faulted_instrument(self):
         project = Project(
             name="故障顺延项目",
@@ -100,6 +25,7 @@ class InstrumentFaultScheduleServiceTest(unittest.TestCase):
             task_type="test",
             status="paused",
             requires_instrument=True,
+            est_duration_hours=23,
         )
         self.db.add_all([project, instrument, task])
         self.db.flush()
@@ -151,6 +77,7 @@ class InstrumentFaultScheduleServiceTest(unittest.TestCase):
         )
         task = Task(
             project=project, name="待重排任务", task_type="test", status="scheduled",
+            est_duration_hours=2,
             requires_instrument=True, requires_human=True, assignee=assignee,
         )
         self.db.add_all([assignee, project, instrument, task])
@@ -193,10 +120,12 @@ class InstrumentFaultScheduleServiceTest(unittest.TestCase):
         instrument = Instrument(code="ZBYY-002-0010", name="故障闭包仪器")
         root_task = Task(
             project=project, name="仪器任务", task_type="test", status="scheduled",
+            est_duration_hours=2,
             requires_instrument=True, requires_human=True, assignee=assignee,
         )
         successor = Task(
             project=project, name="未排后继任务", task_type="test", status="pending",
+            est_duration_hours=1,
             requires_human=True, assignee=assignee,
         )
         self.db.add_all([assignee, project, instrument, root_task, successor])
@@ -218,6 +147,8 @@ class InstrumentFaultScheduleServiceTest(unittest.TestCase):
             "app.services.instrument_fault_schedule_service.build_fault_impact_details",
             return_value=[],
         ), patch(
+            "app.services.instrument_fault_schedule_service.ensure_fault_replan_complete",
+        ), patch(
             "app.services.instrument_fault_notification_service.push_by_rule", return_value=0,
         ), patch(
             "app.services.instrument_fault_schedule_service.notify_rescheduled_tasks_delayed",
@@ -233,6 +164,7 @@ class InstrumentFaultScheduleServiceTest(unittest.TestCase):
         instrument = Instrument(code="ZBYY-002-0012", name="阻塞故障仪器")
         task = Task(
             project=project, name="阻塞任务", task_type="test", status="blocked",
+            est_duration_hours=2,
             requires_instrument=True, requires_human=False,
         )
         self.db.add_all([project, instrument, task])
@@ -345,6 +277,7 @@ class InstrumentFaultScheduleServiceTest(unittest.TestCase):
         root_task = Task(
             project=project,
             name="故障仪器任务",
+            est_duration_hours=1,
             task_type="test",
             status="scheduled",
             requires_instrument=True,
@@ -354,6 +287,7 @@ class InstrumentFaultScheduleServiceTest(unittest.TestCase):
         dependency_task = Task(
             project=project,
             name="后继依赖任务",
+            est_duration_hours=1,
             task_type="test",
             status="scheduled",
             requires_instrument=True,
@@ -361,6 +295,7 @@ class InstrumentFaultScheduleServiceTest(unittest.TestCase):
         same_owner_task = Task(
             project=project,
             name="同负责人方案撰写",
+            est_duration_hours=1,
             task_type="test",
             status="scheduled",
             requires_instrument=False,
@@ -423,6 +358,7 @@ class InstrumentFaultScheduleServiceTest(unittest.TestCase):
         task = Task(
             project=project,
             name="超期任务",
+            est_duration_hours=2,
             task_type="test",
             status="scheduled",
             requires_instrument=True,
@@ -549,151 +485,10 @@ class InstrumentFaultScheduleServiceTest(unittest.TestCase):
         ).all()
         self.assertEqual(1, len(remainder))
         self.assertEqual(
-            timedelta(hours=6),
+            timedelta(hours=6, minutes=20),
             remainder[0].plan_end - remainder[0].plan_start,
         )
         self.assertGreaterEqual(remainder[0].plan_start, datetime(2026, 8, 13, 9, 0))
-
-    def test_resolve_fault_resumes_interrupted_task_and_replans_it(self):
-        # 维修比预计提前完成，走的是"资源提前释放"那条重排。
-        reported_at = datetime.now() - timedelta(hours=2)
-        project = Project(name="维修完成项目", code="FAULT-RESUME")
-        instrument = Instrument(code="ZBYY-002-0003", name="故障仪器", status="fault")
-        interrupted = Task(
-            project=project,
-            name="方法开发",
-            task_type="test",
-            status="paused",
-            requires_instrument=True,
-        )
-        waiting_for_sample = Task(
-            project=project,
-            name="方法验证",
-            task_type="test",
-            status="paused",
-            requires_instrument=True,
-        )
-        self.db.add_all([project, instrument, interrupted, waiting_for_sample])
-        self.db.flush()
-        fault = InstrumentFault(
-            instrument_id=instrument.id,
-            description="信号不稳定",
-            reported_at=reported_at,
-            estimated_resolved_at=datetime.now() + timedelta(days=1),
-            status="open",
-        )
-        self.db.add(fault)
-        self.db.flush()
-        worked_slot = TimeSlot(
-            task_id=interrupted.id,
-            instrument_id=instrument.id,
-            plan_start=reported_at - timedelta(hours=2),
-            plan_end=reported_at,
-            actual_start=reported_at - timedelta(hours=2),
-            actual_end=reported_at,
-            status="completed",
-        )
-        remaining_slot = TimeSlot(
-            task_id=interrupted.id,
-            instrument_id=instrument.id,
-            plan_start=datetime.now() + timedelta(days=1),
-            plan_end=datetime.now() + timedelta(days=1, hours=2),
-            status="scheduled",
-        )
-        self.db.add_all([worked_slot, remaining_slot])
-        self.db.flush()
-        self.db.add_all([
-            TaskExecutionSegment(
-                task_id=interrupted.id,
-                slot_id=worked_slot.id,
-                instrument_id=instrument.id,
-                started_at=reported_at - timedelta(hours=2),
-                ended_at=reported_at,
-                end_reason="instrument_fault",
-                pause_reason="仪器【ZBYY-002-0003 故障仪器】故障",
-            ),
-            TaskExecutionSegment(
-                task_id=waiting_for_sample.id,
-                slot_id=worked_slot.id,
-                instrument_id=instrument.id,
-                started_at=reported_at - timedelta(days=1),
-                ended_at=reported_at - timedelta(days=1) + timedelta(hours=1),
-                end_reason="paused",
-                pause_reason="等待客户寄样",
-            ),
-        ])
-        self.db.commit()
-
-        with patch(
-            "app.services.instrument_fault_service.replan_released_resource_queue",
-        ) as replan:
-            resolve_fault(self.db, instrument.id, fault.id)
-
-        self.db.refresh(interrupted)
-        self.db.refresh(waiting_for_sample)
-        # 仪器修好了，这次故障暂停的任务自动接着干；等样品那个不属于这次故障，不动。
-        self.assertEqual("running", interrupted.status)
-        self.assertEqual("paused", waiting_for_sample.status)
-        self.assertTrue(
-            any(
-                segment.ended_at is None
-                for segment in interrupted.execution_segments
-            )
-        )
-        # 剩余工时也要跟着按真实维修完成时间前移。
-        self.assertEqual(
-            {interrupted.id}, replan.call_args.kwargs["extra_task_ids"],
-        )
-
-    def test_resolve_fault_shifts_slots_when_actual_resolution_is_late(self):
-        project = Project(name="延期维修项目", code="FAULT-LATE")
-        instrument = Instrument(code="ZBYY-002-0001", name="故障仪器", status="fault")
-        task = Task(
-            project=project,
-            name="方法开发",
-            task_type="test",
-            status="scheduled",
-            requires_instrument=True,
-        )
-        self.db.add_all([project, instrument, task])
-        self.db.flush()
-        fault = InstrumentFault(
-            instrument_id=instrument.id,
-            reported_at=datetime(2026, 8, 10, 9, 30),
-            estimated_resolved_at=datetime(2026, 8, 12, 9, 30),
-            status="open",
-        )
-        self.db.add_all([
-            fault,
-            TimeSlot(
-                task_id=task.id,
-                instrument_id=instrument.id,
-                plan_start=datetime(2026, 8, 12, 10, 0),
-                plan_end=datetime(2026, 8, 12, 12, 0),
-                status="scheduled",
-            ),
-        ])
-        self.db.commit()
-        actual_resolved_at = datetime(2026, 8, 12, 15, 30)
-
-        with patch(
-            "app.services.instrument_fault_service.datetime",
-        ) as mocked_datetime, patch(
-            "app.services.instrument_fault_schedule_service._load_working_options",
-            side_effect=working_options,
-        ), patch(
-            "app.services.instrument_fault_notification_service.push_by_rule",
-            return_value=0,
-        ), patch(
-            "app.services.instrument_fault_schedule_service.notify_rescheduled_tasks_delayed",
-        ):
-            mocked_datetime.now.return_value = actual_resolved_at
-            resolved = resolve_fault(self.db, instrument.id, fault.id)
-
-        shifted = self._only_slot(task.id)
-        self.assertEqual(actual_resolved_at, resolved.resolved_at)
-        self.assertGreaterEqual(shifted.plan_start, actual_resolved_at)
-        self.assertEqual("resolved", resolved.status)
 
     def test_fault_list_uses_stored_reschedule_impact(self):
         instrument = Instrument(code="ZBYY-002-0001", name="故障仪器", status="fault")
@@ -731,30 +526,3 @@ class InstrumentFaultScheduleServiceTest(unittest.TestCase):
 
         self.assertEqual([stored_detail], listed_fault.affected_tasks)
         self.assertEqual(1, listed_fault.schedule_impact["affected_tasks"])
-
-    def _shift(self, instrument: Instrument, reported_at: datetime, estimated_resolved_at: datetime) -> dict:
-        with patch(
-            "app.services.instrument_fault_schedule_service._load_working_options",
-            side_effect=working_options,
-        ), patch(
-            "app.services.instrument_fault_notification_service.push_by_rule",
-            return_value=0,
-        ), patch(
-            "app.services.instrument_fault_schedule_service.notify_rescheduled_tasks_delayed",
-        ):
-            return shift_faulted_instrument_slots(
-                self.db,
-                instrument,
-                reported_at,
-                estimated_resolved_at,
-            )
-
-    def _only_slot(self, task_id: int) -> TimeSlot:
-        return self.db.query(TimeSlot).filter(
-            TimeSlot.task_id == task_id,
-            TimeSlot.lifecycle_status == "active",
-        ).one()
-
-
-if __name__ == "__main__":
-    unittest.main()

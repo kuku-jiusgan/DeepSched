@@ -21,6 +21,16 @@ class SchedulerExternalGateDependencyTest(unittest.TestCase):
 
         self.assertEqual([(3, 1)], dependencies)
 
+    def test_root_external_gate_does_not_require_a_scheduled_predecessor(self):
+        gate = SimpleNamespace(id=2, is_external_gate=True, predecessors=[])
+        validation = SimpleNamespace(
+            id=3,
+            is_external_gate=False,
+            predecessors=[SimpleNamespace(predecessor=gate)],
+        )
+
+        self.assertEqual([], build_dependencies([validation]))
+
 
 if __name__ == "__main__":
     unittest.main()

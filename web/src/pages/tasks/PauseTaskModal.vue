@@ -39,7 +39,7 @@
           >
             <div class="pause-candidate-title">
               {{ candidate.project_code }} · {{ candidate.task_name }}
-              <a-tag v-if="candidate.is_paused" color="orange">恢复</a-tag>
+              <a-tag v-if="candidate.is_paused" color="orange">已暂停</a-tag>
             </div>
             <div class="pause-candidate-meta">
               {{ candidate.project_name }} · {{ formatWindow(candidate) }}

@@ -136,6 +136,7 @@ export interface PendingApprovalSegment {
   project_name: string;
   task_id: number;
   task_name: string;
+  top_level_task_name: string | null;
   hours: number;
   /** 同一任务按工作日切成多段，段序号用于区分。 */
   segment_index: number;
@@ -175,6 +176,7 @@ export interface ApprovalGate {
   approved_by_name?: string | null;
   approval_note?: string | null;
   predecessor_tasks: ApprovalGateTaskRef[];
+  incomplete_predecessor_names: string[];
   unlock_tasks: ApprovalGateTaskRef[];
   latest_approval_at?: string | null;
   risk_status: ApprovalRiskStatus;
@@ -247,7 +249,7 @@ export interface Instrument {
 
 export interface InstrumentFault {
   id: number;
-  instrument_id: number;
+  instrument_id: number | null;
   reported_at: string;
   estimated_resolved_at: string | null;
   resolved_at: string | null;
@@ -258,8 +260,8 @@ export interface InstrumentFault {
     affected_tasks: number;
     notified_users: number;
     risk_tasks?: number;
-  };
-  affected_tasks?: FaultAffectedTask[];
+  } | null;
+  affected_tasks?: FaultAffectedTask[] | null;
 }
 
 export interface FaultAffectedTask {
@@ -277,6 +279,11 @@ export interface FaultAffectedTask {
   reason: string;
 }
 
+export interface NightRunActualWindow {
+  start: string | null;
+  end: string | null;
+}
+
 export interface TimeSlot {
   id: number;
   task_id: number;
@@ -291,9 +298,12 @@ export interface TimeSlot {
   status: string;
   execution_status?: string;
   is_night_run?: boolean;
+  /** 后端按夜间运行状态提供的实际区间，与任务人工执行记录分开。 */
+  night_run_actual_window?: NightRunActualWindow | null;
   /** 后端按工作日历切好的显示分段：周末与每日工作时段之外不出现色块。 */
   display_spans?: [string, string][];
   task_name?: string;
+  top_level_task_name?: string | null;
   task_type?: string | null;
   task_status?: string | null;
   delay_status?: 'delayed' | 'not_delayed';

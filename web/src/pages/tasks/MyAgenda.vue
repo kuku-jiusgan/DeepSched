@@ -76,7 +76,7 @@
                 type="primary"
                 :disabled="!isOwnAgenda"
                 @click="startAgendaItem(item)"
-              ><PlayCircleOutlined /> {{ startActionLabel(item) }}</a-button>
+              ><PlayCircleOutlined /> 开始</a-button>
               <a-button
                 v-if="canComplete(item)"
                 v-operation.readonly="'complete'"
@@ -279,16 +279,11 @@ function canPause(item: AgendaDisplayItem) {
 }
 
 function canReportDelay(item: AgendaDisplayItem) {
-  return item.execution_status !== 'completed'
+  return item.can_report_delay && item.execution_status !== 'completed'
 }
 
 async function startAgendaItem(item: AgendaDisplayItem) {
-  const isPaused = item.execution_status === 'paused'
-  await runAction(() => startTask(item.slot_id), isPaused ? '任务已恢复' : '任务已开始')
-}
-
-function startActionLabel(item: AgendaDisplayItem) {
-  return item.execution_status === 'paused' ? '恢复' : '开始'
+  await runAction(() => startTask(item.slot_id), '任务已开始')
 }
 
 function openComplete(item: AgendaDisplayItem) {

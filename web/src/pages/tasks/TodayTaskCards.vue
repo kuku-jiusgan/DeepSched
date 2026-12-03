@@ -43,9 +43,11 @@
                 v-operation.readonly="'start'"
                 size="small"
                 class="workspace-action-button workspace-action-button-primary"
+                :loading="isActing(card.task)"
+                :disabled="isBusy"
                 @click="emit('start', card.task)"
               >
-                <PlayCircleOutlined /> {{ card.actionStatus === 'paused' ? '恢复任务' : '开始任务' }}
+                <PlayCircleOutlined /> 开始任务
               </a-button>
               <a-button
                 v-if="canCompleteTask(card.task)"
@@ -61,14 +63,15 @@
                 v-operation.readonly="'pause'"
                 size="small"
                 class="workspace-action-button workspace-action-button-warning"
+                :disabled="isBusy"
                 @click="emit('pause', card.task)"
               >
                 <PauseCircleOutlined /> 暂停
               </a-button>
               <a-tooltip :title="card.nightRunDisabledReason">
-                <a-button v-operation.readonly="'night_run'" size="small" class="workspace-action-button workspace-action-button-primary" :loading="card.isNightRunLoading" :disabled="!card.canNightRun" @click="openAutoSequence(card)">夜间运行</a-button>
+                <a-button v-operation.readonly="'night_run'" size="small" class="workspace-action-button workspace-action-button-primary" :loading="card.isNightRunLoading" :disabled="isBusy || !card.canNightRun" @click="openAutoSequence(card)">夜间运行</a-button>
               </a-tooltip>
-              <a-button v-operation.readonly="'delay'" size="small" class="workspace-action-button workspace-action-button-danger" @click="openDelayReport(card)">延期使用</a-button>
+              <a-button v-if="card.task.can_report_delay" v-operation.readonly="'delay'" size="small" class="workspace-action-button workspace-action-button-danger" :disabled="isBusy" @click="openDelayReport(card)">延期使用</a-button>
             </div>
           </article>
         </div>

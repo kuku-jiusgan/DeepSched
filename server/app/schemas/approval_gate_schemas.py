@@ -11,7 +11,7 @@ GateStatus = Literal["not_submitted", "waiting_approval", "approved"]
 
 class ApprovalGateCreate(BaseModel):
     name: str = "方案签批"
-    predecessor_task_id: int
+    predecessor_task_id: int | None = None
     unlock_task_ids: list[int] = Field(min_length=1)
     assignee_id: int | None = None
 
@@ -58,6 +58,7 @@ class ApprovalGateOut(BaseModel):
     approved_by_name: str | None = None
     approval_note: str | None = None
     predecessor_tasks: list[ApprovalGateTaskRef] = []
+    incomplete_predecessor_names: list[str]
     unlock_tasks: list[ApprovalGateTaskRef] = []
     latest_approval_at: datetime | None = None
     risk_status: Literal["normal", "upcoming", "overdue", "deadline_risk"] = "normal"
@@ -98,8 +99,18 @@ class PendingApprovalSegmentOut(BaseModel):
     project_name: str
     task_id: int
     task_name: str
+    top_level_task_name: str | None = None
     hours: float
     # 同一个任务按工作日切成多段，段序号用于前端渲染时区分。
     segment_index: int = 0
     plan_start: datetime
     plan_end: datetime
+
+
+class PendingApprovalSnapshotOut(BaseModel):
+    status: Literal["ready", "pending", "running", "error"]
+    input_version: int
+    result_version: int | None
+    generated_at: datetime | None
+    error: str | None = None
+    segments: list[PendingApprovalSegmentOut]

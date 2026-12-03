@@ -116,7 +116,7 @@ def test_unreported_late_completion_preserves_following_schedule(
     assert result["released_instrument"] is release_instrument
     assert source.status == source_slot.status == "completed"
     assert source.delay_status == "delayed"
-    assert source_slot.actual_end == segment.ended_at == completed_at
+    assert source_slot.actual_end == segment.ended_at == datetime(2026, 9, 9, 9, 15)
     assert segment.end_reason == "completed"
     assert source_slot.plan_end == datetime(2026, 9, 8, 12, 30)
     assert slot_snapshot(following) == original

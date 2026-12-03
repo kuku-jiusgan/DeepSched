@@ -6,6 +6,7 @@ from time import monotonic
 
 from app.models import Instrument, InstrumentFault, TaskExecutionSegment, TaskNightRun, TimeSlot
 from app.schemas.schemas import UtilizationStats
+from app.services.weekend_run_utilization_service import weekend_ranges_by_instrument
 from app.services.schedule_rule_service import get_solver_constraints
 from app.services.scheduler_helpers import (
     is_allowed_calendar_day,
@@ -18,6 +19,11 @@ TimeRange = tuple[datetime, datetime]
 _CACHE_TTL_SECONDS = 10.0
 _cache_lock = Lock()
 _utilization_cache: dict[tuple[int, datetime, datetime, float], tuple[float, list[UtilizationStats]]] = {}
+
+
+def invalidate_utilization_cache() -> None:
+    with _cache_lock:
+        _utilization_cache.clear()
 
 
 def calculate_instrument_utilization(
@@ -39,6 +45,7 @@ def calculate_instrument_utilization(
     slot_map = _load_slots_by_instrument(db, window_start, window_end)
     segment_map = _load_segments_by_instrument(db, slot_map, window_start, window_end)
     night_map = _load_nights_by_instrument(db, window_start, window_end)
+    weekend_map = weekend_ranges_by_instrument(db, window_start, window_end)
     fault_map = _load_faults_by_instrument(db, window_start, window_end)
     for instrument in instruments:
         effective_ranges = _effective_work_ranges(
@@ -61,6 +68,7 @@ def calculate_instrument_utilization(
         actual_ranges = _subtract_ranges([
             *_intersections(actual_ranges, effective_ranges),
             *night_ranges,
+            *weekend_map.get(instrument.id, []),
         ], fault_ranges)
         actual_hours = _covered_hours(actual_ranges)
         result.append(UtilizationStats(

@@ -308,8 +308,11 @@ def _probe_deadlines(
                     for deadline in deadlines.values()
                 )
             result = apply_project_plan(db, current_project_id, **apply_kwargs)
-        if getattr(result, "status", "error") != "error":
+        result_status = getattr(result, "status", "error")
+        if result_status in {"applied", "insert_confirmation_required"}:
             return FEASIBLE
+        if result_status != "error":
+            return UNDETERMINED
         solver_status = (getattr(result, "schedule_failure", None) or {}).get("solver_status")
         return INFEASIBLE if solver_status == "INFEASIBLE" else UNDETERMINED
     except Exception:

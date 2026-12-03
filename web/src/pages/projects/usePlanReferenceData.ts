@@ -10,11 +10,10 @@ export function usePlanReferenceData() {
   const taskTypeMap = ref<Record<string, TaskTypeConfig>>({})
   const userOptions = ref<{ label: string; value: number }[]>([])
   const instrumentOptions = ref<{ label: string; value: number }[]>([])
+  const instrumentLabels = ref<Record<number, string>>({})
 
   const instrumentCodeMap = computed(() => {
-    const map: Record<number, string> = {}
-    instrumentOptions.value.forEach(instrument => { map[instrument.value] = instrument.label })
-    return map
+    return instrumentLabels.value
   })
 
   function getTaskTypeName(code: string) {
@@ -34,7 +33,11 @@ export function usePlanReferenceData() {
   async function loadInstruments() {
     try {
       const insts = await getInstruments({ include_unavailable: true })
-      instrumentOptions.value = insts.map(instrument => ({
+      instrumentLabels.value = Object.fromEntries(insts.map(instrument => [
+        instrument.id,
+        [instrument.code, instrument.name, instrument.model].filter(Boolean).join(' · '),
+      ]))
+      instrumentOptions.value = insts.filter(instrument => instrument.availability_status === 'available').map(instrument => ({
         label: [instrument.code, instrument.name, instrument.model].filter(Boolean).join(' · '),
         value: instrument.id,
       }))

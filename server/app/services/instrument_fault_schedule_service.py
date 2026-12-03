@@ -3,9 +3,11 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timedelta
 
-from sqlalchemy import or_
-
-from app.models import Instrument, InstrumentFault, Task, TaskDependency, TimeSlot
+from app.domain.instrument_fault import InstrumentFaultScheduleConflict
+from app.models import Instrument, Task, TaskDependency, TimeSlot
+from app.repositories.unfinished_schedule_repository import (
+    instrument_unfinished_slots, unstarted_slots, UNFINISHED_SLOT_STATUSES,
+)
 from app.services.instrument_status_service import delete_time_slots_and_refresh
 from app.services.instrument_fault_notification_service import (
     notify_fault_rescheduled_assignees,
@@ -25,23 +27,12 @@ from app.services.schedule_advance_notification_service import (
 from app.services.schedule_delay_service import _load_working_options
 from app.services.schedule_forward_slot_service import build_forward_slots
 from app.services.schedule_replan_closure_service import collect_replan_task_ids
+from app.services.fault_replan_validation_service import ensure_fault_replan_complete
+from app.services.fault_queue_order_service import ordered_fault_snapshots, resource_ready_at, reserve_resources
 
 
-ACTIVE_SLOT_STATUSES = [
-    "pending",
-    "scheduled",
-    "running",
-    "paused",
-    "blocked",
-    "interrupted",
-]
+ACTIVE_SLOT_STATUSES = UNFINISHED_SLOT_STATUSES
 ACTIVE_TASK_STATUSES = ["pending", "scheduled", "running", "paused", "blocked", "interrupted"]
-
-
-class InstrumentFaultScheduleConflict(Exception):
-    def __init__(self, message: str, impact: dict):
-        super().__init__(message)
-        self.impact = impact
 
 
 _logger = logging.getLogger(__name__)
@@ -67,12 +58,14 @@ def shift_faulted_instrument_slots(
     )
     movable_slots = _movable_slots(db, affected_task_ids, reported_at)
     if not movable_slots:
-        return _impact([], 0, 0, 0, 0)
+        raise InstrumentFaultScheduleConflict("故障任务缺少可重排的未执行时间槽", {})
     first_start = min(slot.plan_start for slot in movable_slots)
     shift_to = max(estimated_resolved_at, first_start)
+    context = build_fault_replan_context(db, affected_task_ids, reported_at, estimated_resolved_at)
     if shift_to <= first_start:
+        ensure_fault_replan_complete(db, affected_task_ids, estimated_resolved_at, context["remaining_duration_minutes"])
         return evaluate_fault_impact(db, instrument, reported_at, estimated_resolved_at)
-    delay_minutes = _rounded_delay_minutes(shift_to - first_start)
+    delay_minutes = _rounded_delay_minutes(shift_to - max(first_start, reported_at))
     original_windows = capture_task_schedule_windows(
         db,
         {slot.task_id for slot in movable_slots},
@@ -105,20 +98,25 @@ def shift_faulted_instrument_slots(
 
     options = _load_working_options(db, reported_at)
     details = []
-    for snapshots in sorted(
-        snapshots_by_task.values(),
-        key=lambda items: (items[0]["plan_start"], items[0]["task_id"]),
-    ):
+    resource_ends = {}
+    tasks = _tasks_by_id(db, affected_task_ids)
+    for snapshots in ordered_fault_snapshots(snapshots_by_task, tasks):
+        task = tasks[snapshots[0]["task_id"]]
+        earliest_start = resource_ready_at(task, snapshots, resource_ends, estimated_resolved_at)
         details.append(
             _restore_shifted_task(
                 db,
                 snapshots,
                 delay_minutes,
                 options,
+                context["remaining_duration_minutes"][task.id],
+                earliest_start,
             )
         )
+        reserve_resources(task, snapshots, resource_ends, datetime.fromisoformat(details[-1]["shifted_end"]))
 
     rebuild_instrument_bridge_reservations(db)
+    ensure_fault_replan_complete(db, affected_task_ids, estimated_resolved_at, context["remaining_duration_minutes"])
 
     tasks = _tasks_by_id(db, {detail["task_id"] for detail in details})
     notified_users = notify_fault_rescheduled_assignees(
@@ -243,6 +241,7 @@ def _replan_fault_with_cp_sat(
         remaining_duration_minutes=context["remaining_duration_minutes"],
         planning_start_at=context["planning_start_at"],
         replaceable_after=context["replaceable_after"],
+        expand_closure=False,
         advance_notification_reason=f"仪器“{instrument.name}”故障",
         commit=False,
     )
@@ -251,6 +250,7 @@ def _replan_fault_with_cp_sat(
             result.get("message", "仪器故障后无法完成统一重排"),
             _impact([], 0, 0, 0, 0),
         )
+    ensure_fault_replan_complete(db, task_ids, estimated_resolved_at, context["remaining_duration_minutes"])
     details = build_fault_impact_details(db, set(original_windows), original_windows)
     tasks = _tasks_by_id(db, {detail["task_id"] for detail in details})
     notified_users = notify_fault_rescheduled_assignees(
@@ -269,32 +269,13 @@ def _replan_fault_with_cp_sat(
     )
 
 
-def fault_affected_tasks(db, fault: InstrumentFault) -> list[dict]:
-    if not fault.instrument_id or not fault.estimated_resolved_at:
-        return []
-    instrument = db.query(Instrument).filter(Instrument.id == fault.instrument_id).first()
-    if not instrument:
-        return []
-    impact = evaluate_fault_impact(
-        db,
-        instrument,
-        fault.reported_at,
-        fault.estimated_resolved_at,
-    )
-    return impact["affected_task_details"]
-
-
 def evaluate_fault_impact(
     db,
     instrument: Instrument,
     reported_at: datetime,
     estimated_resolved_at: datetime,
 ) -> dict:
-    # 先把这台仪器上正在做的活停掉：故障重排只搬时间槽，搬完仍挂着"进行中"的
-    # 任务会变成没有时间槽的幽灵，仪器上同时显示两个任务在跑。
-    interrupt_running_tasks_on_instrument(
-        db, instrument.id, reported_at, _interrupt_reason(instrument),
-    )
+    """只预览排程影响，不修改任务、执行记录或时间槽。"""
     affected_slots = _affected_slots(db, instrument.id, reported_at)
     if not affected_slots:
         return _impact([], 0, 0, 0, 0)
@@ -307,10 +288,10 @@ def evaluate_fault_impact(
         return _impact([], 0, 0, 0, 0)
     first_start = min(slot.plan_start for slot in slots)
     shift_to = max(estimated_resolved_at, first_start)
-    delay_minutes = _rounded_delay_minutes(shift_to - first_start)
+    delay_minutes = _rounded_delay_minutes(shift_to - max(first_start, reported_at))
     snapshots_by_task = _group_slot_snapshots(slots)
     details = [
-        _preview_shifted_task(db, snapshots, delay_minutes)
+        _preview_shifted_task(db, snapshots, delay_minutes, estimated_resolved_at)
         for snapshots in snapshots_by_task.values()
     ]
     details.sort(key=lambda item: item["original_start"])
@@ -318,18 +299,7 @@ def evaluate_fault_impact(
 
 
 def _affected_slots(db, instrument_id: int, reported_at: datetime) -> list[TimeSlot]:
-    return (
-        db.query(TimeSlot)
-        .filter(
-            TimeSlot.instrument_id == instrument_id,
-            TimeSlot.status.in_(ACTIVE_SLOT_STATUSES),
-            TimeSlot.lifecycle_status == "active",
-            TimeSlot.plan_end > reported_at,
-            TimeSlot.actual_end.is_(None),
-        )
-        .order_by(TimeSlot.plan_start, TimeSlot.id)
-        .all()
-    )
+    return instrument_unfinished_slots(db, instrument_id)
 
 
 def _affected_task_ids(db, affected_slots: list[TimeSlot]) -> set[int]:
@@ -343,7 +313,9 @@ def _expand_resource_closure(db, task_ids: set[int], instrument_id: int, release
             Task.id.in_(task_ids), Task.assignee_id.isnot(None),
         ).all()
     }
-    return collect_replan_task_ids(db, task_ids, {instrument_id}, assignee_ids, released_at)
+    return collect_replan_task_ids(
+        db, task_ids, {instrument_id}, assignee_ids, released_at, include_overdue=True,
+    )
 
 
 def _include_dependency_descendants(db, task_ids: set[int]) -> set[int]:
@@ -369,23 +341,7 @@ def _include_dependency_descendants(db, task_ids: set[int]) -> set[int]:
 def _movable_slots(db, task_ids: set[int], cutoff: datetime) -> list[TimeSlot]:
     if not task_ids:
         return []
-    slots = (
-        db.query(TimeSlot)
-        .filter(
-            TimeSlot.task_id.in_(task_ids),
-            TimeSlot.status.in_(ACTIVE_SLOT_STATUSES),
-            TimeSlot.lifecycle_status == "active",
-            TimeSlot.actual_end.is_(None),
-            TimeSlot.plan_end > cutoff,
-            or_(
-                TimeSlot.actual_start.is_(None),
-                TimeSlot.actual_start >= cutoff,
-            ),
-        )
-        .order_by(TimeSlot.plan_start, TimeSlot.id)
-        .all()
-    )
-    return slots
+    return unstarted_slots(db, task_ids)
 
 
 def _restore_shifted_task(
@@ -393,11 +349,12 @@ def _restore_shifted_task(
     snapshots: list[dict],
     delay_minutes: int,
     options: dict,
+    duration_minutes: int,
+    earliest_start: datetime,
 ) -> dict:
     first_slot = snapshots[0]
     task = db.query(Task).filter(Task.id == first_slot["task_id"]).first()
-    duration_minutes = _duration_minutes(snapshots)
-    shifted_start = first_slot["plan_start"] + timedelta(minutes=delay_minutes)
+    shifted_start = max(earliest_start, first_slot["plan_start"] + timedelta(minutes=delay_minutes))
     dependency_ready = _dependency_ready_time(db, task)
     if dependency_ready and dependency_ready > shifted_start:
         shifted_start = dependency_ready
@@ -409,9 +366,6 @@ def _restore_shifted_task(
         duration_minutes,
         shifted_start,
         options,
-        ignore_instrument_free_human_conflicts=bool(
-            task and task.requires_instrument
-        ),
     )
     if not ranges:
         raise InstrumentFaultScheduleConflict(
@@ -421,7 +375,7 @@ def _restore_shifted_task(
     status = "scheduled" if first_slot["status"] == "running" else first_slot["status"]
     for start, end in ranges:
         db.add(TimeSlot(
-            task_id=first_slot["task_id"],
+            task=task,
             schedule_run_id=first_slot["schedule_run_id"],
             instrument_id=first_slot["instrument_id"],
             plan_start=start,
@@ -438,12 +392,12 @@ def _restore_shifted_task(
     return _detail(task, snapshots, ranges[0][0], ranges[-1][1])
 
 
-def _preview_shifted_task(db, snapshots: list[dict], delay_minutes: int) -> dict:
+def _preview_shifted_task(db, snapshots: list[dict], delay_minutes: int, earliest_start: datetime) -> dict:
     task = db.query(Task).filter(Task.id == snapshots[0]["task_id"]).first()
     original_start = min(slot["plan_start"] for slot in snapshots)
     original_end = max(slot["plan_end"] for slot in snapshots)
-    shifted_start = original_start + timedelta(minutes=delay_minutes)
-    shifted_end = original_end + timedelta(minutes=delay_minutes)
+    shifted_start = max(earliest_start, original_start + timedelta(minutes=delay_minutes))
+    shifted_end = original_end + (shifted_start - original_start)
     return _detail(task, snapshots, shifted_start, shifted_end)
 
 
@@ -505,13 +459,6 @@ def _dependency_ready_time(db, task: Task | None) -> datetime | None:
         TimeSlot.lifecycle_status == "active",
         TimeSlot.status.in_(ACTIVE_SLOT_STATUSES),
     ).order_by(TimeSlot.plan_end.desc()).limit(1).scalar()
-
-
-def _duration_minutes(snapshots: list[dict]) -> int:
-    return sum(
-        max(0, int((slot["plan_end"] - slot["plan_start"]).total_seconds() / 60))
-        for slot in snapshots
-    )
 
 
 def _rounded_delay_minutes(delta) -> int:

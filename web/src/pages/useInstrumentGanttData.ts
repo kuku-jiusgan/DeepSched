@@ -1,15 +1,15 @@
 import { ref, type Ref } from 'vue'
 import { message } from 'ant-design-vue'
 import dayjs, { type Dayjs } from 'dayjs'
+import { usePendingApprovalForecast } from './usePendingApprovalForecast'
 import {
   getInstrumentFaults,
   getInstrumentBridgeReservations,
   getInstruments,
-  getPendingApprovalSegments,
   getTaskTypes,
   getTimeslots,
 } from '@/services/api'
-import type { Instrument, InstrumentBridgeReservation, InstrumentFault, PendingApprovalSegment, TimeSlot } from '@/types'
+import type { Instrument, InstrumentBridgeReservation, InstrumentFault, TimeSlot } from '@/types'
 
 export type InstrumentGanttViewMode = 'day' | 'week' | 'month'
 
@@ -42,9 +42,8 @@ export function useInstrumentGanttData(options: InstrumentGanttDataOptions) {
   const faults = ref<InstrumentFault[]>([])
   const bridgeReservations = ref<InstrumentBridgeReservation[]>([])
   const taskTypeMap = ref<Record<string, string>>({})
-  // 方案签批通过前，下游任务不进排程也不落地时间槽。甘特图要在已排时间块
-  // 之后把这部分待排工时显式列出来，否则排程看起来会比真实情况乐观。
-  const pendingSegments = ref<PendingApprovalSegment[]>([])
+  const forecast = usePendingApprovalForecast()
+  const { pendingSegments } = forecast
   let activeRequest: Promise<void> | null = null
   let isReloadPending = false
 
@@ -69,6 +68,7 @@ export function useInstrumentGanttData(options: InstrumentGanttDataOptions) {
     let initialDataLoaded = false
     try {
       const range = visibleRange(options.viewMode.value, options.cursorDate.value)
+      const forecastRequest = forecast.load().then(() => options.afterLoad())
       // 首屏只等待甘特图绘制所需的数据；辅助标记随后补齐，避免慢接口阻塞整个页面。
       const [[timeslots, reservations], instrumentItems] = await Promise.all([
         Promise.all([getTimeslots(range, REQUEST_TIMEOUT_MS), getInstrumentBridgeReservations(range, REQUEST_TIMEOUT_MS)]),
@@ -81,14 +81,13 @@ export function useInstrumentGanttData(options: InstrumentGanttDataOptions) {
       if (!silent) loading.value = false
       await options.afterLoad()
 
-      const [faultResult, typeResult, pendingResult] = await Promise.allSettled([
+      const [faultResult, typeResult] = await Promise.allSettled([
         getInstrumentFaults(),
         getTaskTypes(),
-        getPendingApprovalSegments(),
+        forecastRequest,
       ])
       if (faultResult.status === 'fulfilled') faults.value = faultResult.value
       if (typeResult.status === 'fulfilled') taskTypeMap.value = Object.fromEntries(typeResult.value.map(type => [type.code, type.name]))
-      if (pendingResult.status === 'fulfilled') pendingSegments.value = pendingResult.value
       await options.afterLoad()
     } catch (error: unknown) {
       if (!silent) {

@@ -8,7 +8,9 @@ from app.domain.task_schedule import (
     planned_task_window,
     select_actionable_segment,
 )
+from app.domain.task_delay import has_task_started
 from app.domain.task_status import resolve_task_execution_status
+from app.domain.task_hierarchy import top_level_task_name as _top_level_task_name
 from app.repositories.workspace_repository import (
     get_active_user,
     list_agenda_slots,
@@ -28,7 +30,11 @@ from app.schemas.workspace_schemas import (
     AgendaItemOut,
     AgendaOut,
 )
-from app.services.task_execution_service import TaskExecutionInvalidError, ensure_paused_state_consistent
+from app.services.task_execution_service import (
+    TaskExecutionInvalidError,
+    ensure_paused_state_consistent,
+    paused_task_has_no_future_slot,
+)
 from app.services.project_actual_hours_service import task_actual_hours_map
 from app.services.task_progress_service import planned_task_hours, planned_task_minutes
 from app.services.user_role_service import has_any_role
@@ -53,8 +59,8 @@ def get_workspace_tasks(db, user, now: datetime | None = None) -> list[Workspace
     tasks = list_workspace_tasks(db, user)
     actual_hours_by_task = task_actual_hours_map(db, [task.id for task in tasks])
     task_segments = {task.id: workspace_segments(task) for task in tasks}
-    slot_ids = [slot.id for segments in task_segments.values() for slot in segments]
-    delay_by_slot = _delay_details_by_slot(list_delay_logs(db, slot_ids))
+    slot_ids = [slot.id for task in tasks for slot in task.time_slots]
+    delay_by_task = _delay_details_by_task(list_delay_logs(db, slot_ids))
     resume_priority_by_task = _resume_priorities(db)
     night_context = load_working_time_context(db, current_time, current_time + timedelta(days=1))
 
@@ -62,7 +68,7 @@ def get_workspace_tasks(db, user, now: datetime | None = None) -> list[Workspace
         _workspace_task_out(
             task,
             task_segments[task.id],
-            delay_by_slot,
+            delay_by_task,
             resume_priority_by_task,
             current_time,
             actual_hours_by_task.get(task.id),
@@ -73,14 +79,14 @@ def get_workspace_tasks(db, user, now: datetime | None = None) -> list[Workspace
 
 
 def _workspace_task_out(
-    task, segments, delay_by_slot, resume_priority_by_task, now: datetime, actual_duration_hours: float | None,
+    task, segments, delay_by_task, resume_priority_by_task, now: datetime, actual_duration_hours: float | None,
     night_run,
 ) -> WorkspaceTaskOut:
     planned_start, planned_end = planned_task_window(segments)
     if not _has_actual_duration(task, segments):
         actual_duration_hours = None
     actionable = select_actionable_segment(segments, now)
-    delay_detail = _task_delay_detail(task, actionable, segments, delay_by_slot)
+    delay_detail = _task_delay_detail(task, delay_by_task)
 
     execution_status = _workspace_execution_status(task, segments, actionable)
     actual_start, actual_end = _workspace_actual_window(task, segments, execution_status)
@@ -96,8 +102,12 @@ def _workspace_task_out(
         project_name=task.project.name if task.project else None,
         project_code=task.project.code if task.project else None,
         execution_status=execution_status,
+        can_report_delay=has_task_started(task),
         est_duration_hours=planned_task_hours(task),
-        completion_ready=int(task.executed_minutes or 0) >= planned_task_minutes(task),
+        completion_ready=(
+            int(task.executed_minutes or 0) >= planned_task_minutes(task)
+            or paused_task_has_no_future_slot(task, now)
+        ),
         actual_duration_hours=actual_duration_hours,
         task_window=TaskWindowOut(start=planned_start, end=planned_end),
         actual_window=TaskWindowOut(start=actual_start, end=actual_end),
@@ -129,15 +139,6 @@ def _workspace_execution_status(task, segments, actionable) -> str:
     if actionable and actionable.status in {"paused", "interrupted"}:
         return actionable.status
     return resolve_task_execution_status(task)
-
-
-def _top_level_task_name(task) -> str | None:
-    current = task
-    visited: set[int] = set()
-    while current.parent is not None and current.id not in visited:
-        visited.add(current.id)
-        current = current.parent
-    return current.name if current is not task else None
 
 
 def get_workspace_agenda(
@@ -206,6 +207,7 @@ def _agenda_item(slot) -> AgendaItemOut | None:
         task_status=task.status,
         slot_status=slot.status,
         execution_status=_workspace_execution_status(task, segments, slot),
+        can_report_delay=has_task_started(task),
         project_id=project.id,
         project_code=project.code,
         project_name=project.name,
@@ -293,33 +295,31 @@ def _segment_out(segment) -> WorkspaceSegmentOut:
     )
 
 
-def _task_delay_detail(task, actionable, segments, delay_by_slot) -> dict:
+def _task_delay_detail(task, delay_by_task) -> dict:
     if task.delay_status != "delayed":
         return {"hours": None, "reason": None, "reported_at": None}
-    preferred_slots = ([actionable] if actionable else []) + list(reversed(segments))
-    seen: set[int] = set()
-    for slot in preferred_slots:
-        if slot.id in seen:
-            continue
-        seen.add(slot.id)
-        detail = delay_by_slot.get(slot.id)
-        if detail and detail.get("task_id") == task.id:
-            return {
-                "hours": detail.get("delay_hours"),
-                "reason": detail.get("reason"),
-                "reported_at": detail.get("reported_at"),
-            }
-    return {"hours": None, "reason": None, "reported_at": None}
+    detail = delay_by_task.get(task.id, {})
+    return {
+        "hours": int(task.additional_planned_minutes or 0) / 60,
+        "reason": detail.get("reason"),
+        "reported_at": detail.get("reported_at"),
+    }
 
 
-def _delay_details_by_slot(logs) -> dict[int, dict]:
-    result: dict[int, dict] = {}
+def _delay_details_by_task(logs) -> dict[int, dict]:
+    grouped: dict[int, list] = {}
     for log in logs:
-        if log.target_id in result:
-            continue
         detail = _audit_detail(log.detail)
-        detail["reported_at"] = log.created_at
-        result[log.target_id] = detail
+        task_id = detail.get("task_id")
+        if task_id is not None:
+            grouped.setdefault(task_id, []).append((log, detail))
+    result = {}
+    for task_id, reports in grouped.items():
+        reasons = [detail["reason"] for _, detail in reversed(reports) if detail.get("reason")]
+        result[task_id] = {
+            "reason": "；".join(dict.fromkeys(reasons)) or None,
+            "reported_at": reports[0][0].created_at,
+        }
     return result
 
 

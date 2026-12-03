@@ -13,9 +13,6 @@ from app.services.user_role_service import has_any_role
 
 
 APPROVAL_WRITE_ROLES = FULL_PROJECT_ACCESS_ROLES - {"项目管理员"}
-APPROVAL_WORKSPACE_ALL_VIEW_ROLES = {"系统管理员", "项目管理员"}
-
-
 def project_or_404(db, project_id: int) -> Project:
     project = db.query(Project).filter(Project.id == project_id).first()
     if not project:

@@ -10,6 +10,7 @@ from app.schemas.approval_gate_schemas import ApprovalGateOut, ApprovalGateTaskR
 from app.services.approval_gate_access_service import can_operate_gate_task
 from app.services.approval_gate_graph_service import task_completed_at
 from app.services.approval_gate_schedule_context import approval_top_level_task_name
+from app.services.task_execution_service import incomplete_predecessor_names
 from app.services.user_role_service import has_role
 
 
@@ -77,6 +78,7 @@ def gate_out(db, gate: Task, user: User) -> ApprovalGateOut:
         approved_by_name=gate.approved_by_user.display_name if gate.approved_by_user else None,
         approval_note=gate.approval_note,
         predecessor_tasks=predecessor_tasks,
+        incomplete_predecessor_names=incomplete_predecessor_names(gate),
         unlock_tasks=unlock_tasks,
         latest_approval_at=latest_approval_at,
         risk_status=risk_status,

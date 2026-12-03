@@ -25,8 +25,18 @@
     <a-spin v-if="loading" size="large" style="display: block; margin: 80px auto" />
 
     <template v-else>
+      <a-alert v-if="taskLoadError && activeTab !== 'approved'" type="error" show-icon class="workspace-load-error" :message="taskLoadError">
+        <template #action>
+          <a-button size="small" :loading="isRefreshing" :disabled="actingId !== null" @click="fetchData()">重新加载</a-button>
+        </template>
+      </a-alert>
+      <a-alert v-if="approvalLoadError && (activeTab === 'active' || activeTab === 'approved')" type="error" show-icon class="workspace-load-error" :message="approvalLoadError">
+        <template #action>
+          <a-button size="small" :loading="isRefreshing" :disabled="actingId !== null" @click="fetchData()">重新加载</a-button>
+        </template>
+      </a-alert>
       <MobileWorkspaceTaskList
-        v-if="isMobile && activeTab !== 'active' && activeTab !== 'approved'"
+        v-if="!taskLoadError && isMobile && activeTab !== 'active' && activeTab !== 'approved'"
         :tasks="mobileTasks"
         :title="mobileTitle"
         :empty-text="mobileEmptyText"
@@ -35,7 +45,7 @@
         @complete="handleComplete"
         @pause="handlePause"
       />
-      <section v-if="isMobile && activeTab === 'approved'" class="mobile-approved-list">
+      <section v-if="!approvalLoadError && isMobile && activeTab === 'approved'" class="mobile-approved-list">
         <article v-for="gate in filteredApprovedGates" :key="gate.id" class="mobile-approved-card">
           <a-tag color="blue">已签批</a-tag>
           <div class="mobile-approved-project">{{ gate.project_code }} · {{ gate.project_name }}</div>
@@ -53,7 +63,7 @@
       </section>
 
       <TodayTaskCards
-        v-if="activeTab === 'active'"
+        v-if="!taskLoadError && activeTab === 'active'"
         :tasks="tasks"
         :acting-id="actingId"
         @start="handleStart"
@@ -62,11 +72,11 @@
         @refreshed="fetchData"
       >
         <template #additional-group>
-          <ApprovalConfirmationGroup :approval-gates="approvalGates" @refreshed="fetchData" />
+          <ApprovalConfirmationGroup v-if="!approvalLoadError" :approval-gates="approvalGates" @refreshed="fetchData" />
         </template>
       </TodayTaskCards>
 
-      <a-table v-if="!isMobile && (activeTab === 'pending' || activeTab === 'completed')" :dataSource="filtered" :columns="columns" rowKey="task_id" size="middle"
+      <a-table v-if="!taskLoadError && !isMobile && (activeTab === 'pending' || activeTab === 'completed')" :dataSource="filtered" :columns="columns" rowKey="task_id" size="middle"
         :pagination="{ pageSize: 20, showSizeChanger: true }">
         <template #bodyCell="{ column, record }">
           <template v-if="column.key === 'status'">
@@ -117,8 +127,9 @@
                 class="task-action-button task-action-button-start"
                 @click="handleStart(record)"
                 :loading="actingId === record.actionable_slot?.id"
+                :disabled="actingId !== null"
               >
-                <PlayCircleOutlined /> {{ workspaceActionStatus(record) === 'paused' ? '恢复' : '开始' }}
+                <PlayCircleOutlined /> 开始
               </a-button>
               <a-button
                 v-operation="'complete'"
@@ -126,6 +137,7 @@
                 size="small"
                 class="task-action-button task-action-button-complete"
                 :loading="actingId === record.actionable_slot?.id"
+                :disabled="actingId !== null"
                 @click="handleComplete(record)"
               >
                 <CheckCircleOutlined /> 完成
@@ -137,7 +149,7 @@
       </a-table>
 
       <a-table
-        v-if="!isMobile && activeTab === 'approved'"
+        v-if="!approvalLoadError && !isMobile && activeTab === 'approved'"
         :dataSource="filteredApprovedGates"
         :columns="approvedColumns"
         rowKey="id"
@@ -199,10 +211,8 @@ import { ref, computed, onBeforeUnmount, onMounted } from 'vue'
 import { message } from 'ant-design-vue'
 import { CheckCircleOutlined, PlayCircleOutlined, SearchOutlined } from '@ant-design/icons-vue'
 import {
-  getApprovalGates, startTask, completeTask, getTaskTypes,
+  startTask, completeTask, getTaskTypes,
 } from '@/services/api'
-import { getMyTasks } from '@/services/workspaceApi'
-import type { ApprovalGate } from '@/types'
 import type { WorkspaceTask } from '@/domains/tasks/workspaceTask'
 import {
   actionableSlotId,
@@ -218,14 +228,15 @@ import ApprovalConfirmationGroup from './ApprovalConfirmationGroup.vue'
 import PauseTaskModal from './PauseTaskModal.vue'
 import MobileWorkspaceTaskList from './MobileWorkspaceTaskList.vue'
 import { useMobileViewport } from '@/composables/useMobileViewport'
+import { useWorkspaceData } from './useWorkspaceData'
 import './workspaceActionButtons.css'
 import './personalWorkspace.css'
 import dayjs from 'dayjs'
 
-const tasks = ref<WorkspaceTask[]>([])
-const approvalGates = ref<ApprovalGate[]>([])
-const approvedGates = ref<ApprovalGate[]>([])
-const loading = ref(true)
+const {
+  tasks, approvalGates, approvedGates, loading, isRefreshing,
+  taskLoadError, approvalLoadError, fetchData,
+} = useWorkspaceData()
 const activeTab = ref<string>('active')
 // 输入即过滤，与项目台账一致：过滤发生在已加载的数据上，不需要点查询。
 const projectKeyword = ref('')
@@ -236,7 +247,6 @@ const releaseConfirmTask = ref<WorkspaceTask | null>(null)
 const pauseModalOpen = ref(false)
 const pauseTaskRecord = ref<WorkspaceTask | null>(null)
 const { isMobile } = useMobileViewport()
-let activeFetch: Promise<void> | null = null
 
 const EARLY_RELEASE_THRESHOLD_MINUTES = 30
 
@@ -388,54 +398,25 @@ const approvedColumns = [
   { title: '备注', key: 'approval_note', width: 180 },
 ]
 
-async function fetchData(isSilent = false, refreshAfterActive = false) {
-  if (activeFetch) {
-    await activeFetch
-    if (refreshAfterActive) await fetchData(isSilent)
-    return
-  }
-  const request = loadWorkspaceData(isSilent)
-  activeFetch = request
-  try {
-    await request
-  } finally {
-    if (activeFetch === request) activeFetch = null
-  }
-}
-
-async function loadWorkspaceData(isSilent: boolean) {
-  try {
-    const [taskResult, approvalResult] = await Promise.all([
-      getMyTasks(),
-      getApprovalGates({ page_size: 500, workspace_only: true }),
-    ])
-    tasks.value = taskResult
-    approvalGates.value = approvalResult.items.filter((item) => item.gate_status !== 'approved')
-    approvedGates.value = approvalResult.items.filter((item) => item.gate_status === 'approved')
-  } catch {
-    if (!isSilent) message.error('加载工作台失败')
-  } finally {
-    loading.value = false
-  }
-}
-
 function refreshWorkspaceWhenActive() {
-  if (document.visibilityState === 'visible') void fetchData(true)
+  if (document.visibilityState === 'visible') void fetchData(false)
 }
 
 async function handleStart(record: WorkspaceTask) {
+  if (actingId.value !== null) return
   const slotId = actionableSlotId(record)
   if (!slotId) return
   actingId.value = slotId
   try {
     await startTask(slotId)
-    message.success(workspaceActionStatus(record) === 'paused' ? '任务已恢复' : '任务已开始')
-    fetchData()
+    message.success('任务已开始')
+    await refreshAfterTaskAction('任务已开始')
   } catch (error: unknown) { message.error(errorDetail(error, '开始任务失败')) }
   finally { actingId.value = null }
 }
 
 function handlePause(record: WorkspaceTask) {
+  if (actingId.value !== null) return
   pauseTaskRecord.value = record
   pauseModalOpen.value = true
 }
@@ -445,10 +426,7 @@ const releaseConfirmContent = computed(() => {
   if (!record) return ''
   const earlyMinutes = getEarlyCompletionMinutes(record)
   const timing = `当前完成时间比计划完成时间 ${formatTaskPlanEnd(record)} 提前约 ${earlyMinutes} 分钟。`
-  const priority = record.resume_priority
-  if (!priority) return `${timing}释放仪器后，同项目同仪器的后续任务可按约束前移。`
-  const project = [priority.project_code, priority.project_name].filter(Boolean).join(' · ')
-  return `${timing}释放仪器后，项目【${project || '未命名项目'}】任务【${priority.task_name}】将优先恢复并开始。`
+  return timing
 })
 
 async function handleComplete(record: WorkspaceTask) {
@@ -493,7 +471,7 @@ async function submitComplete(record: WorkspaceTask, releaseInstrument: boolean)
   try {
     const result = await completeTask(slotId, { release_instrument: releaseInstrument })
     message.success(completionMessage(result, releaseInstrument))
-    await fetchData(false, true)
+    await refreshAfterTaskAction('任务已完成')
     return true
   } catch (error: unknown) {
     message.error(errorDetail(error, '完成任务失败'))
@@ -501,6 +479,11 @@ async function submitComplete(record: WorkspaceTask, releaseInstrument: boolean)
   } finally {
     actingId.value = null
   }
+}
+
+async function refreshAfterTaskAction(successText: string) {
+  const result = await fetchData()
+  if (!result.tasksLoaded) taskLoadError.value = `${successText}，页面数据刷新失败`
 }
 
 function completionMessage(result: { message?: string; moved_tasks?: number }, releaseInstrument: boolean) {

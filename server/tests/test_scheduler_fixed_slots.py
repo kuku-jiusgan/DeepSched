@@ -303,7 +303,7 @@ class SchedulerFixedSlotsTest(unittest.TestCase):
         solver = cp_model.CpSolver()
         self.assertIn(solver.Solve(model), (cp_model.OPTIMAL, cp_model.FEASIBLE))
 
-    def test_early_started_future_slot_does_not_block_until_plan_end(self):
+    def test_early_started_future_slot_blocks_from_actual_start(self):
         model = cp_model.CpModel()
         horizon_start = datetime.now().replace(second=0, microsecond=0)
         current_slot = TimeSlot(
@@ -341,7 +341,7 @@ class SchedulerFixedSlotsTest(unittest.TestCase):
         )
 
         solver = cp_model.CpSolver()
-        self.assertIn(solver.Solve(model), (cp_model.OPTIMAL, cp_model.FEASIBLE))
+        self.assertEqual(cp_model.INFEASIBLE, solver.Solve(model))
 
     def test_human_tasks_for_same_assignee_cannot_overlap(self):
         model = cp_model.CpModel()

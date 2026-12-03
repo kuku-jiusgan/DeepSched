@@ -3,6 +3,7 @@
 .task-action-button-complete { color: #ffffff !important; background: var(--color-success) !important; border-color: var(--color-success) !important; }
 .task-action-button-complete:hover, .task-action-button-complete:focus { color: #ffffff !important; background: #15803d !important; border-color: #15803d !important; }
 .release-confirm-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 24px; }
+.workspace-load-error { margin-bottom: 16px; }
 .workspace-project-search { display: flex; align-items: center; gap: 8px; padding-bottom: 12px; }
 .workspace-project-search .ant-input-affix-wrapper { width: 240px; }
 .approved-project-code { color: var(--color-accent); font-family: var(--font-mono); font-size: 12px; }

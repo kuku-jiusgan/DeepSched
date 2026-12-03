@@ -1,5 +1,5 @@
 import dayjs from 'dayjs'
-import type { TimeSlot } from '@/types'
+import type { NightRunActualWindow, TimeSlot } from '@/types'
 import { taskStatusLabel } from '@/utils/statusMeta'
 
 /** 悬浮框里的时间文案。
@@ -17,6 +17,10 @@ export interface TooltipSlot extends TimeSlot {
 const DATE_TIME = 'MM-DD HH:mm:ss'
 const PLAN_TIME = 'MM-DD HH:mm'
 
+export function taskTitleText(task: Pick<TimeSlot, 'task_name' | 'top_level_task_name'>): string | undefined {
+  return task.top_level_task_name ?? task.task_name
+}
+
 export function taskActualStartText(slot: TooltipSlot): string {
   return slot.task_actual_start
     ? dayjs(slot.task_actual_start).format(DATE_TIME)
@@ -28,6 +32,15 @@ export function taskActualEndText(slot: TooltipSlot): string {
   // 任务级结束只在任务完成后才有值，缺它就是"还没做完"，不能拿这一段的结束顶上。
   const label = taskStatusLabel(slot.task_status)
   return label ? `未完成（${label}）` : '未完成'
+}
+
+export function nightRunActualStartText(window: NightRunActualWindow): string {
+  return window.start ? dayjs(window.start).format(DATE_TIME) : '未开始'
+}
+
+export function nightRunActualEndText(window: NightRunActualWindow): string {
+  if (window.end) return dayjs(window.end).format(DATE_TIME)
+  return window.start ? '运行中' : '未开始'
 }
 
 export function slotPlanRangeText(slot: TooltipSlot): string {

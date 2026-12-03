@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from app.domain.execution_time import execution_minute
 
 from app.models import Task, TimeSlot
 from app.services.task_pause_followup_service import target_followup_groups
@@ -115,9 +116,8 @@ class PauseSwitchContext:
 
 
 def build_pause_switch_context(db, source_slot: TimeSlot, target_slot: TimeSlot, started_at: datetime) -> PauseSwitchContext:
-    # 实际切换时刻不能先向下截断；求解器统一向上对齐到 30 分钟刻度。
-    # 否则整半小时后的几秒内切换，会把新计划排到源任务实际结束之前。
-    switch_time = started_at
+    # 实际事件统一记到分钟，求解器再按排程时间单位对齐计划。
+    switch_time = execution_minute(started_at)
     target_slots = task_queue_slots(db, target_slot)
     source_slots = task_queue_slots(db, source_slot)
     target_end = max(slot.plan_end for slot in target_slots)

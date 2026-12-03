@@ -8,6 +8,7 @@ from ortools.sat.python import cp_model
 from sqlalchemy.orm import joinedload
 
 from app.models import InstrumentBridgeReservation, TimeSlot
+from app.domain.resource_occupancy import slot_occupancy_range
 from app.services.scheduler_helpers import datetime_to_units
 
 
@@ -16,20 +17,14 @@ FIXED_SLOT_STATUSES = ["scheduled", "running", "completed", "paused", "blocked",
 
 def _fixed_slot_range(
     slot: TimeSlot | InstrumentBridgeReservation, now: datetime,
-) -> tuple[datetime, datetime]:
+) -> tuple[datetime, datetime] | None:
     # now 必须由调用方给定，不能就地读挂钟：一个已开工未结束的槽，它占用的区间
     # 右端是"到此刻为止"，每过一秒就变一次，同一道题两次构造出的模型就不同了。
     if isinstance(slot, InstrumentBridgeReservation) or getattr(
         slot, "is_bridge_reservation", False,
     ):
         return slot.plan_start, slot.plan_end
-    if slot.status == "completed":
-        return slot.actual_start, slot.actual_end
-    if slot.actual_start:
-        if slot.plan_start > now:
-            return slot.plan_start, slot.plan_end
-        return slot.actual_start, slot.actual_end or max(slot.plan_end, now)
-    return slot.plan_start, slot.plan_end
+    return slot_occupancy_range(slot, now)
 
 
 def _merge_task_ranges(
@@ -156,7 +151,10 @@ def add_human_capacity_constraints(
         task = slot.task
         if not task or not task.requires_human or not task.assignee_id:
             continue
-        start_time, end_time = _fixed_slot_range(slot, now)
+        occupancy = _fixed_slot_range(slot, now)
+        if occupancy is None:
+            continue
+        start_time, end_time = occupancy
         start_unit = datetime_to_units(start_time, horizon_start)
         end_unit = datetime_to_units(end_time, horizon_start)
         if end_unit <= 0 or start_unit >= total_units:
@@ -201,10 +199,17 @@ def add_instrument_capacity_constraints(
     fixed_by_instrument: dict[int, list[tuple[TimeSlot | InstrumentBridgeReservation, int, int]]] = defaultdict(list)
     fixed_bridge_reservations = fixed_bridge_reservations or []
     maintenance_windows = maintenance_windows or []
+    # 在合并区间之前保留保护信息。合并可能保留同任务的另一个槽对象。
+    protected_task_ids = {
+        slot.task_id for slot in fixed_slots if _is_protected_slot(slot)
+    }
     for slot in [*fixed_slots, *fixed_bridge_reservations]:
         if slot.instrument_id is None:
             continue
-        start_time, end_time = _fixed_slot_range(slot, now)
+        occupancy = _fixed_slot_range(slot, now)
+        if occupancy is None:
+            continue
+        start_time, end_time = occupancy
         start_unit = datetime_to_units(start_time, horizon_start)
         end_unit = datetime_to_units(end_time, horizon_start)
         if end_unit <= 0 or start_unit >= total_units:
@@ -247,7 +252,7 @@ def add_instrument_capacity_constraints(
         protected_ends = [
             end_unit
             for slot, _, end_unit in fixed_by_instrument.get(instrument.id, [])
-            if isinstance(slot, TimeSlot) and _is_protected_slot(slot)
+            if slot.task_id in protected_task_ids
         ]
         if protected_ends:
             protected_queue_end = max(protected_ends)

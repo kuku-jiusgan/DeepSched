@@ -255,6 +255,37 @@ class ProjectPlanDraftServiceTest(unittest.TestCase):
         ).one()
         self.assertEqual("predecessor", dependency.dependency_type)
 
+    def test_task_plan_edit_does_not_mark_unapproved_downstream_dirty(self):
+        """未签批下游没有正式排程，计划修改不能显示为可立即重排。"""
+        method = Task(
+            project_id=self.project.id, name="方案撰写", task_type="QCFA_001",
+            status="scheduled", est_duration_hours=4,
+        )
+        downstream = Task(
+            project_id=self.project.id, name="方法验证", task_type="FFYZ_001",
+            status="waiting_external", schedule_dirty=False, est_duration_hours=8,
+        )
+        self.db.add_all([method, downstream])
+        self.db.flush()
+        self.db.add(TaskDependency(
+            task_id=downstream.id, predecessor_id=method.id,
+            dependency_type="predecessor",
+        ))
+        self.db.commit()
+
+        update_task_plan(
+            self.db, method.id, TaskUpdate(est_duration_hours=6),
+        )
+
+        self.assertTrue(self.db.get(Task, method.id).schedule_dirty)
+        self.assertFalse(self.db.get(Task, downstream.id).schedule_dirty)
+
+        update_task_plan(
+            self.db, downstream.id, TaskUpdate(est_duration_hours=10),
+        )
+
+        self.assertFalse(self.db.get(Task, downstream.id).schedule_dirty)
+
     def test_hours_over_project_limit_rolls_back_whole_batch(self):
         data = ProjectPlanDraftCommitIn(tasks=[
             self._task(-1, "超限任务", "FFKF_001", 101),

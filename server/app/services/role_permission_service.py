@@ -6,6 +6,7 @@ ADMIN_ROLE = "系统管理员"
 PAGE_CATALOG = [
     ("/operations/cockpit", "首页", "运营数据中台", []),
     ("/operations/reports", "项目工时统计报表", "报表中心", []),
+    ("/operations/monthly-person-hours", "月度人员工时报表", "报表中心", []),
     ("/operations/instrument-utilization", "仪器利用率报表", "报表中心", []),
     ("/operations/lab-status", "实验室状态大屏", "运营数据中台", []),
     ("/kanban/instrument-gantt", "仪器甘特图", "资源看板", []),
@@ -15,6 +16,7 @@ PAGE_CATALOG = [
     ("/tasks/workspace", "个人工作台", "任务管理", [("start", "开始任务"), ("complete", "完成任务"), ("pause", "暂停任务"), ("interrupt", "中断任务"), ("delay", "报告延期"), ("night_run", "夜间运行"), ("submit", "提交方案"), ("approve", "确认方案"), ("confirm_impact", "确认排程影响")]),
     ("/tasks/agenda", "我的安排", "任务管理", [("start", "开始任务"), ("complete", "完成任务"), ("pause", "暂停任务"), ("delay", "报告延期")]),
     ("/tasks/faults", "故障提报", "任务管理", [("create", "提报故障"), ("resolve", "解除故障")]),
+    ("/tasks/weekend-runs", "周末运行", "任务管理", [("create", "登记运行"), ("edit", "编辑"), ("delete", "删除")]),
     ("/projects/detection-tasks", "检测任务管理", "项目管理", [("create", "新建"), ("edit", "编辑"), ("delete", "删除")]),
     ("/projects/ledger", "项目台账管理", "项目管理", [("create", "新建项目"), ("edit", "编辑项目"), ("delete", "删除项目"), ("task_edit", "维护任务")]),
     ("/projects/plan-breakdown", "项目计划拆解", "项目管理", [("create_task", "添加任务"), ("edit_task", "编辑任务"), ("delete_task", "删除任务"), ("import_template", "模板导入"), ("approval_gate", "添加方案签批"), ("save_draft", "仅保存计划"), ("schedule", "保存并排程")]),
@@ -28,7 +30,7 @@ PAGE_CATALOG = [
     ("/system/users", "用户管理", "系统管理", [("create", "添加用户"), ("edit", "编辑用户"), ("password", "修改密码"), ("delete", "删除用户")]),
     ("/system/roles", "角色管理", "系统管理", [("save", "保存权限")]),
     ("/system/basic", "标准任务类型", "系统管理", [("create", "新增类型"), ("edit", "编辑类型"), ("toggle", "启用/停用"), ("delete", "删除类型")]),
-    ("/system/calendar", "工作日历管理", "系统管理", []),
+    ("/system/calendar", "工作日历管理", "系统管理", [("sync", "同步今明年节假日")]),
 ]
 PAGE_KEYS = {item[0] for item in PAGE_CATALOG}
 PAGE_ACTIONS = {key: actions for key, _name, _group, actions in PAGE_CATALOG}
@@ -132,7 +134,7 @@ def _default_permission(role: str, page_key: str) -> dict:
             return {"can_view": True, "can_operate": False, "action_permissions": _all_actions(page_key, False)}
         return {"can_view": can_view, "can_operate": can_view, "action_permissions": _all_actions(page_key, can_view)}
     can_view = page_key in {"/operations/cockpit", "/dashboard"} or page_key.startswith(ANALYST_PREFIXES)
-    can_operate = page_key in {"/tasks/workspace", "/tasks/faults"}
+    can_operate = page_key in {"/tasks/workspace", "/tasks/faults", "/tasks/weekend-runs"}
     return {"can_view": can_view, "can_operate": can_operate, "action_permissions": _all_actions(page_key, can_operate)}
 
 

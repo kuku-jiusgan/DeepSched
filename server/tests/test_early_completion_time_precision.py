@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 from unittest.mock import patch
 
 import pytest
@@ -77,12 +77,14 @@ def test_completion_with_seconds_advances_manual_successor(db, cross_project):
     assert result["status"] == "ok"
     assert result["moved_tasks"] == 1, result["message"]
     assert method.status == "completed"
-    assert completed_slot.actual_end == completed_at
+    assert completed_slot.actual_start == datetime(2026, 9, 9, 8, 35)
+    assert completed_slot.actual_end == datetime(2026, 9, 9, 10, 0)
     assert future_slot.lifecycle_status == "superseded"
     assert original_writing.lifecycle_status == "superseded"
     new_slot = db.query(TimeSlot).filter(
         TimeSlot.task_id == writing.id, TimeSlot.lifecycle_status == "active",
     ).one()
-    assert new_slot.plan_start == datetime(2026, 9, 9, 10, 30)
-    assert new_slot.plan_end == datetime(2026, 9, 9, 11)
+    expected_start = datetime(2026, 9, 9, 10, 30) if cross_project else datetime(2026, 9, 9, 10)
+    assert new_slot.plan_start == expected_start
+    assert new_slot.plan_end == expected_start + timedelta(minutes=30)
     assert new_slot.actual_start is None

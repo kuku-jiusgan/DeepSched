@@ -11,8 +11,7 @@ from app.schemas.project_hours_report_schemas import (
     ProjectHoursReportOut,
     ProjectHoursTaskOut,
 )
-from app.services.detection_task_service import list_detection_tasks
-from app.services.project_access_service import list_visible_projects
+from app.services.report_project_access_service import list_reportable_projects
 from app.services.project_actual_hours_service import task_actual_hours_map
 from app.services.project_status_service import calculate_project_status
 from app.models import AuditLog, TaskExecutionSegment, TimeSlot
@@ -27,7 +26,7 @@ def build_project_hours_report(
     statuses: set[str] | None = None,
 ) -> ProjectHoursReportOut:
     projects = _filter_projects(
-        _reportable_projects(db, user),
+        list_reportable_projects(db, user),
         start_date,
         end_date,
         keyword,
@@ -53,18 +52,6 @@ def build_project_hours_report(
         actual_hours=round(sum(item.actual_hours for item in items), 2),
         items=items,
     )
-
-
-def _reportable_projects(db, user) -> list:
-    """报表覆盖的对象：正式项目，加上检测任务。
-
-    一个检测任务在业务上就相当于一个项目——它本身也是一条 Project 记录，
-    只是下面固定挂一个任务，所以在报表里同样按一行项目展示、汇总进合计。
-
-    两类记录各有各的可见范围（检测任务允许执行人看自己的），因此分别走各自
-    模块的可见性函数，而不是在这里放宽成同一套角色判断。
-    """
-    return list_visible_projects(db, user) + list_detection_tasks(db, user)
 
 
 def export_project_hours_report(report: ProjectHoursReportOut) -> BytesIO:
